@@ -2,7 +2,7 @@ name: Pre-Beta Build
 
 on:
   schedule:
-    - cron: '0 * * * *'      # hourly; gate job skips the build if no commit in the last ~70min
+    - cron: '0 * * * *'      # hourly; gate job skips the build when this main HEAD already has a full pre-beta build
   workflow_dispatch:
     inputs:
       agents:
@@ -46,32 +46,56 @@ jobs:
             const headSha = head.commit.sha;
             const agentCount = process.env.ALL_AGENTS.split(',').length;
 
-            const { data: runs } = await github.rest.actions.listWorkflowRuns({
-              owner, repo,
-              workflow_id: 'pre-beta-build.yml',
-              branch,
-              status: 'success',
-              per_page: 100,
-            });
-            let lastBuilt = null;
-            for (const run of runs.workflow_runs) {
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+            const withRetry = async (label, fn) => {
+              for (let attempt = 1; attempt <= 4; attempt++) {
+                try {
+                  return await fn();
+                } catch (error) {
+                  const status = error.status;
+                  const retryable = status === 429 || status >= 500 || (!status && error.request);
+                  if (!retryable || attempt === 4) throw error;
+                  const delayMs = Math.min(1000 * 2 ** (attempt - 1), 8000);
+                  core.warning(`${label} failed${status ? ` with HTTP ${status}` : ''}; retrying in ${delayMs}ms (attempt ${attempt}/4)`);
+                  await sleep(delayMs);
+                }
+              }
+            };
+
+            const workflowRuns = await withRetry('list workflow runs', () => github.paginate(
+              github.rest.actions.listWorkflowRuns,
+              {
+                owner, repo,
+                workflow_id: 'pre-beta-build.yml',
+                branch,
+                status: 'success',
+                head_sha: headSha,
+                per_page: 100,
+              },
+            ));
+            let foundFullBuild = false;
+            let fullBuildRunId = null;
+            let checkedRunCount = 0;
+            for (const run of [...workflowRuns].reverse()) {
               if (run.id === context.runId) continue;
-              const jobs = await github.paginate(
+              const jobs = await withRetry(`list jobs for run ${run.id}`, () => github.paginate(
                 github.rest.actions.listJobsForWorkflowRun,
                 { owner, repo, run_id: run.id, per_page: 100 },
-              );
+              ));
+              checkedRunCount++;
               // A full build tags every agent. Skipped-gate runs and partial
               // manual builds (agents subset) do not count.
               const tagged = jobs.filter(
                 (j) => j.name.startsWith('tag') && j.conclusion === 'success',
               ).length;
               if (tagged >= agentCount) {
-                lastBuilt = run.head_sha;
+                foundFullBuild = true;
+                fullBuildRunId = run.id;
                 break;
               }
             }
-            const run = lastBuilt !== headSha;
-            core.info(`main HEAD ${headSha}, last full pre-beta build ${lastBuilt ?? 'none found'} -> should_run=${run}`);
+            const run = !foundFullBuild;
+            core.info(`main HEAD ${headSha}, checked ${checkedRunCount}/${workflowRuns.length} successful runs at this SHA; full build ${foundFullBuild ? `found in run ${fullBuildRunId}` : 'not found'} -> should_run=${run}`);
             core.setOutput('should_run', run ? 'true' : 'false');
 
   matrix:
