@@ -133,7 +133,8 @@ fn default_mcp_listen() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct AgentCoreConfig {    /// AgentCore Runtime ARN (required)
+pub struct AgentCoreConfig {
+    /// AgentCore Runtime ARN (required)
     pub runtime_arn: String,
     /// ACP agent command to run in the PTY shell (default: kiro-cli acp --trust-all-tools)
     #[serde(default = "default_agentcore_shell_command")]
@@ -1752,6 +1753,19 @@ pub struct PoolConfig {
     /// more wakeups while the agent is streaming normally.
     #[serde(default = "default_liveness_check_secs")]
     pub liveness_check_secs: u64,
+    /// Per-batch dispatch watchdog timeout (seconds). When a batch dispatch
+    /// exceeds this, the lane consumer abandons the hung in-flight future,
+    /// discards the poisoned session (the next batch spawns a fresh one),
+    /// posts a visible error to the thread, and keeps draining the lane —
+    /// a hung agent must never silently blackhole a thread. `0` disables the
+    /// watchdog (legacy behavior).
+    ///
+    /// Relationship to `prompt_hard_timeout_secs`: that inner broker-level
+    /// ceiling guards the per-prompt streaming recv loop; this outer watchdog
+    /// covers the whole batch path including session acquisition and lock
+    /// waits, so when both are set this one should normally be the smaller.
+    #[serde(default = "default_dispatch_timeout_secs")]
+    pub dispatch_timeout_secs: u64,
     /// Grace period after `prompt_hard_timeout_secs` before a session stuck
     /// with its connection mutex held is force-evicted from the pool.
     #[serde(default = "default_hung_grace_secs")]
@@ -1934,6 +1948,10 @@ fn default_max_sessions() -> usize {
 fn default_ttl_hours() -> u64 {
     4
 }
+pub(crate) fn default_dispatch_timeout_secs() -> u64 {
+    900
+}
+
 pub(crate) fn default_prompt_hard_timeout_secs() -> u64 {
     30 * 60
 }
@@ -1993,6 +2011,7 @@ impl Default for PoolConfig {
             prompt_hard_timeout_secs: default_prompt_hard_timeout_secs(),
             liveness_check_secs: default_liveness_check_secs(),
             hung_grace_secs: default_hung_grace_secs(),
+            dispatch_timeout_secs: default_dispatch_timeout_secs(),
             default_config_options: HashMap::new(),
         }
     }
@@ -2501,6 +2520,22 @@ fn default_ambient_context_flushes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_dispatch_timeout_secs_defaults_to_900() {
+        let cfg = parse_config_str("[discord]\nbot_token = \"x\"\n", "test").unwrap();
+        assert_eq!(cfg.pool.dispatch_timeout_secs, 900);
+    }
+
+    #[test]
+    fn pool_dispatch_timeout_secs_zero_means_disabled() {
+        let cfg = parse_config_str(
+            "[discord]\nbot_token = \"x\"\n[pool]\ndispatch_timeout_secs = 0\n",
+            "test",
+        )
+        .unwrap();
+        assert_eq!(cfg.pool.dispatch_timeout_secs, 0);
+    }
 
     #[test]
     fn mcp_facade_absent_by_default() {
@@ -3016,9 +3051,7 @@ allowed_users = ["U1234567890abcdef0123456789abcdef"]
         // --- use_adc: config value resolves without touching env ---
         let r = GoogleChatConfig {
             use_adc: Some(true),
-            adc_target_service_account: Some(
-                "chat-bot@project.iam.gserviceaccount.com".into(),
-            ),
+            adc_target_service_account: Some("chat-bot@project.iam.gserviceaccount.com".into()),
             ..Default::default()
         }
         .resolve();

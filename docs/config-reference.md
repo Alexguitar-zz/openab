@@ -427,7 +427,9 @@ Session pool settings for managing concurrent agent sessions.
 |-----|------|---------|-------------|
 | `max_sessions` | usize | `10` | Maximum number of concurrent agent sessions. When full, the oldest idle session is suspended (recoverable); if all sessions are busy, new requests are rejected. |
 | `session_ttl_hours` | u64 | `4` | Session time-to-live in hours. Idle sessions are reclaimed after this period. The example config uses `24`. |
+| `prompt_hard_timeout_secs` | u64 | `1800` | Hard timeout for a single agent prompt at the broker level. After this many seconds without the prompt completing, the broker gives up waiting and the turn errors out. |
 | `hung_grace_secs` | u64 | `120` | Grace period after `prompt_hard_timeout_secs` before a session stuck with its connection mutex held (in-flight prompt) is force-evicted from the pool. Eviction threshold: `prompt_hard_timeout_secs + hung_grace_secs`. |
+| `dispatch_timeout_secs` | u64 | `900` | Per-batch in-flight dispatch watchdog at the consumer-loop level. If a batch (including session setup and the agent prompt) does not complete within this many seconds, the batch is abandoned, the poisoned session is discarded, a visible error is posted to the thread, and the lane continues with the next buffered message instead of silently blackholing all later messages. Set `0` to disable. Relationship to `prompt_hard_timeout_secs`: the broker-level timeout is the inner/net-level guard; this watchdog is the outer lane-level guard and should normally be smaller, so a wedged agent lane self-heals well before the broker timeout would fire. |
 | `default_config_options` | map | `{}` | Config options to set automatically after session creation. Keys are config option IDs (e.g. `mode`, `model`), values are the desired values (e.g. `bypass`, `swe-1-6`). Sent via ACP `session/set_config_option` after each `session/new`. |
 
 **Example** — force Devin to bypass mode and use a specific model:

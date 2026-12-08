@@ -261,6 +261,20 @@ pub struct Dispatcher {
     max_batch_tokens: usize,
     grouping: BatchGrouping,
     idle_timeout: Duration,
+    /// Throttle state for lane-full rejection notices: thread_key → last
+    /// visible-reject instant. Prevents mention storms from spamming threads
+    /// with one error per rejected message.
+    reject_throttle: Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// mpsc channel capacity per lane, decoupled from the mode-derived batch
+    /// cap: in Message mode the batch cap is 1, but the channel must still
+    /// hold several queued messages so bursty input isn't rejected.
+    channel_capacity: usize,
+    /// Per-batch in-flight dispatch timeout. `None` disables the watchdog
+    /// (legacy behavior). When a batch exceeds this duration the consumer
+    /// abandons the hung future, discards the poisoned session, posts a
+    /// visible error, and keeps draining the lane — a hung agent must never
+    /// blackhole a thread permanently.
+    dispatch_timeout: Option<Duration>,
 }
 
 impl Dispatcher {
@@ -282,7 +296,31 @@ impl Dispatcher {
             max_batch_tokens,
             grouping,
             idle_timeout,
+            // Legacy coupling preserved unless `.with_channel_capacity()`
+            // overrides: capacity defaults to the same mode-derived cap the
+            // caller passed as `max_buffered_messages`.
+            reject_throttle: Mutex::new(std::collections::HashMap::new()),
+            channel_capacity: max_buffered_messages,
+            dispatch_timeout: None,
         }
+    }
+
+    /// Builder: set the per-batch dispatch watchdog timeout. `Some(dur)`
+    /// enables the watchdog; `None` disables it, preserving legacy behavior.
+    /// Kept separate from the constructor so existing test call sites compile
+    /// unchanged.
+    pub fn with_dispatch_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.dispatch_timeout = timeout;
+        self
+    }
+
+    /// Builder: override the mpsc channel capacity, decoupling it from the
+    /// batch cap. Without this the capacity stays at the mode cap (legacy: 1
+    /// in Message mode), which under try_send semantics would reject ordinary
+    /// queued messages.
+    pub fn with_channel_capacity(mut self, capacity: usize) -> Self {
+        self.channel_capacity = capacity;
+        self
     }
 
     /// Build the dispatcher key for a (platform, thread, sender) tuple.
@@ -330,10 +368,12 @@ impl Dispatcher {
         adapter: Arc<dyn ChatAdapter>,
         msg: BufferedMessage,
     ) -> Result<(), DispatchError> {
+        let chan_cap = self.channel_capacity;
         let cap = self.max_buffered_messages;
         let target = Arc::clone(&self.target);
         let max_tokens = self.max_batch_tokens;
         let idle_timeout = self.idle_timeout;
+        let dispatch_timeout = self.dispatch_timeout;
 
         // Pre-fetch a generation in case we end up inserting a fresh handle.
         // Wasted if the entry already exists; generations need only be monotonic.
@@ -354,7 +394,7 @@ impl Dispatcher {
             }
 
             let entry = map.entry(thread_key.clone()).or_insert_with(|| {
-                let (tx, rx) = tokio::sync::mpsc::channel(cap);
+                let (tx, rx) = tokio::sync::mpsc::channel(chan_cap);
                 let consumer = tokio::spawn(consumer_loop(
                     thread_key.clone(),
                     thread_channel.clone(),
@@ -364,6 +404,7 @@ impl Dispatcher {
                     cap,
                     max_tokens,
                     idle_timeout,
+                    dispatch_timeout,
                 ));
                 ThreadHandle {
                     tx,
@@ -376,20 +417,72 @@ impl Dispatcher {
             (entry.tx.clone(), entry.generation)
         };
 
-        if let Err(e) = tx.send(msg).await {
+        // try_send tri-branch (blackhole fix):
+        //  - Full   → lane alive but saturated: throttled visible reject,
+        //             NEVER evict a healthy consumer.
+        //  - Closed → consumer died: race-safe evict + one transparent retry
+        //             (legacy path). A second Closed surfaces a visible error.
+        use tokio::sync::mpsc::error::TrySendError;
+        let mut need_retry: Option<BufferedMessage> = None;
+        match tx.try_send(msg) {
+            Ok(()) => {}
+            Err(TrySendError::Full(rejected)) => {
+                // Lane saturated — reject visibly but throttled (60s per lane).
+                // No error reaction spam either: the lane may recover on its
+                // own once the backlog drains.
+                // Scope the std-mutex guard tightly: it must not live across
+                // the await below (a held MutexGuard makes the spawned future
+                // !Send — rustc treats explicit drop() conservatively here, so
+                // the scope itself must end).
+                let notify = {
+                    let now = std::time::Instant::now();
+                    let mut th = self.reject_throttle.lock().unwrap();
+                    match th.get(&thread_key) {
+                        Some(ts)
+                            if now.duration_since(*ts) < std::time::Duration::from_secs(60) =>
+                        {
+                            false
+                        }
+                        _ => {
+                            th.insert(thread_key.clone(), now);
+                            true
+                        }
+                    }
+                };
+                if notify {
+                    warn!(
+                        thread_key = %thread_key,
+                        channel = %thread_channel.channel_id,
+                        "lane buffer full — rejecting message visibly (throttled)"
+                    );
+                    let _ = adapter
+                        .send_message(
+                            &thread_channel,
+                            "⚠️ 派單佇列已滿（agent 忙碌或積壓中），這則訊息未受理——請稍後重送。",
+                        )
+                        .await;
+                }
+                let _ = rejected;
+                return Ok(());
+            }
+            Err(TrySendError::Closed(m)) => {
+                need_retry = Some(m);
+            }
+        }
+
+        if let Some(failed_msg) = need_retry {
             // Consumer has exited between our check and the send — race-safe
             // eviction under lock (§2.5), then transparent retry once.
             //
             // Safe to re-acquire `per_thread` here: the first lock guard above
-            // was dropped before `tx.send().await`, so this acquisition cannot
-            // deadlock against the await point. The same property holds for the
-            // retry acquisition below.
+            // was dropped before `tx.try_send`, so this acquisition cannot
+            // deadlock against the await point. The same property holds for
+            // the retry acquisition below.
             {
                 // SAFETY: no .await while this guard is held.
                 let mut map = self.per_thread.lock().unwrap();
                 Self::try_evict_locked(&mut map, &thread_key, my_generation);
             }
-            let failed_msg = e.0;
 
             // Retry: spawn a fresh consumer and re-send. If this also fails,
             // surface the error to the user.
@@ -398,7 +491,7 @@ impl Dispatcher {
                 // SAFETY: no .await while this guard is held — guard drops at end of block.
                 let mut map = self.per_thread.lock().unwrap();
                 let entry = map.entry(thread_key.clone()).or_insert_with(|| {
-                    let (tx, rx) = tokio::sync::mpsc::channel(cap);
+                    let (tx, rx) = tokio::sync::mpsc::channel(chan_cap);
                     let consumer = tokio::spawn(consumer_loop(
                         thread_key.clone(),
                         thread_channel.clone(),
@@ -408,6 +501,7 @@ impl Dispatcher {
                         cap,
                         max_tokens,
                         idle_timeout,
+                        dispatch_timeout,
                     ));
                     ThreadHandle {
                         tx,
@@ -420,30 +514,38 @@ impl Dispatcher {
                 (entry.tx.clone(), entry.generation)
             };
 
-            if let Err(e2) = retry_tx.send(failed_msg).await {
-                // Retry also failed — truly unexpected. Surface error.
-                {
-                    // SAFETY: no .await while this guard is held.
-                    let mut map = self.per_thread.lock().unwrap();
-                    Self::try_evict_locked(&mut map, &thread_key, retry_gen);
+            match retry_tx.try_send(failed_msg) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_m)) => {
+                    // Freshly spawned consumer but channel already full — a
+                    // concurrent submission beat us to it; the message is
+                    // still queued by design of the winner, so this is a
+                    // no-op success path.
                 }
-                let failed_msg = e2.0;
-                let _ = adapter
-                    .add_reaction(
-                        &failed_msg.trigger_msg,
-                        &self.target.reactions_config().emojis.error,
-                    )
-                    .await;
-                let _ = adapter
-                    .send_message(
-                        &thread_channel,
-                        &format!(
-                            "⚠️ {}",
-                            format_user_error("dispatch consumer exited unexpectedly")
-                        ),
-                    )
-                    .await;
-                return Err(DispatchError::ConsumerDead);
+                Err(TrySendError::Closed(m2)) => {
+                    // Retry also failed — truly unexpected. Surface error.
+                    {
+                        // SAFETY: no .await while this guard is held.
+                        let mut map = self.per_thread.lock().unwrap();
+                        Self::try_evict_locked(&mut map, &thread_key, retry_gen);
+                    }
+                    let _ = adapter
+                        .add_reaction(
+                            &m2.trigger_msg,
+                            &self.target.reactions_config().emojis.error,
+                        )
+                        .await;
+                    let _ = adapter
+                        .send_message(
+                            &thread_channel,
+                            &format!(
+                                "⚠️ {}",
+                                format_user_error("dispatch consumer exited unexpectedly")
+                            ),
+                        )
+                        .await;
+                    return Err(DispatchError::ConsumerDead);
+                }
             }
         }
         Ok(())
@@ -536,6 +638,18 @@ impl Dispatcher {
 // consumer_loop
 // ---------------------------------------------------------------------------
 
+/// Lane-stuck WARN for the dispatch-timeout path, extracted so a capture
+/// subscriber can exercise the real `warn!` macro (mirrors the
+/// `warn_force_evicting_hung` test pattern in pool.rs).
+fn warn_dispatch_timeout(thread_key: &str, channel_id: &str, timeout_secs: u64) {
+    warn!(
+        thread_key = %thread_key,
+        channel = %channel_id,
+        timeout_secs = timeout_secs,
+        "dispatch timeout — abandoning hung batch, discarding session"
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn consumer_loop(
     thread_key: String,
@@ -546,6 +660,7 @@ async fn consumer_loop(
     max_batch: usize,
     max_tokens: usize,
     idle_timeout: Duration,
+    dispatch_timeout: Option<Duration>,
 ) {
     // `pending` holds a message that exceeded the token cap for the current batch;
     // it becomes the first message of the next batch, preserving FIFO.
@@ -598,15 +713,42 @@ async fn consumer_loop(
         // §2.6: read the freshest snapshot in the batch (batch is non-empty).
         let bot_present = batch.last().unwrap().other_bot_present;
 
-        dispatch_batch(
+        let dispatch_fut = dispatch_batch(
             &thread_key,
             &thread_channel,
             &target,
             &adapter,
             batch,
             bot_present,
-        )
-        .await;
+        );
+        match dispatch_timeout {
+            Some(dur) => {
+                if tokio::time::timeout(dur, dispatch_fut).await.is_err() {
+                    // Hung agent — the in-flight batch is abandoned with its
+                    // future. The session is protocol-poisoned (ACP disallows
+                    // concurrent prompts on one session) and must be discarded
+                    // so the next batch spawns a fresh one; the visible error
+                    // tells the user exactly which messages were dropped.
+                    // tear_down's cancel write is itself timeout-guarded, so
+                    // this cannot re-wedge the consumer. The lane stays alive
+                    // and keeps FIFO order for everything still buffered.
+                    warn_dispatch_timeout(&thread_key, &thread_channel.channel_id, dur.as_secs());
+                    target
+                        .discard_session(&Dispatcher::session_key(&thread_channel))
+                        .await;
+                    let _ = adapter
+                        .send_message(
+                            &thread_channel,
+                            &format!(
+                                "⚠️ Agent 無回應（逾時 {} 秒），本批訊息未處理——請重送。session 已重置。",
+                                dur.as_secs()
+                            ),
+                        )
+                        .await;
+                }
+            }
+            None => dispatch_fut.await,
+        }
     }
 }
 
@@ -1380,6 +1522,14 @@ mod tests {
         ensure_err: Mutex<Option<String>>,
         /// If set, `stream_prompt_blocks` returns this error once.
         stream_err: Mutex<Option<String>>,
+        /// Session keys passed to `discard_session` (blackhole-fix assertion).
+        discard_calls: Mutex<Vec<String>>,
+        /// If true on entry, the next `stream_prompt_blocks` consumes the flag
+        /// and then pends forever (simulates a wedged ACP agent).
+        hang_stream_once: Mutex<bool>,
+        /// If set, `stream_prompt_blocks` sleeps this long before succeeding
+        /// (simulates a slow-but-healthy agent).
+        stream_delay: Mutex<Option<Duration>>,
     }
 
     impl MockDispatchTarget {
@@ -1389,6 +1539,9 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 ensure_err: Mutex::new(None),
                 stream_err: Mutex::new(None),
+                discard_calls: Mutex::new(Vec::new()),
+                hang_stream_once: Mutex::new(false),
+                stream_delay: Mutex::new(None),
             }
         }
 
@@ -1422,7 +1575,12 @@ mod tests {
             Ok(true)
         }
 
-        async fn discard_session(&self, _session_key: &str) {}
+        async fn discard_session(&self, session_key: &str) {
+            self.discard_calls
+                .lock()
+                .unwrap()
+                .push(session_key.to_string());
+        }
 
         async fn stream_prompt_blocks(
             &self,
@@ -1439,6 +1597,22 @@ mod tests {
                 other_bot_present,
                 dispatch_channel: thread_channel.clone(),
             });
+            // Hung-agent simulation: consume the flag on entry, then pend
+            // forever. The dispatch-timeout watchdog drops this future, so the
+            // hang must be one-shot — otherwise the lane could never recover.
+            let should_hang = {
+                let mut flag = self.hang_stream_once.lock().unwrap();
+                std::mem::take(&mut *flag)
+            };
+            if should_hang {
+                std::future::pending::<()>().await;
+            }
+            // Copy the value out first: holding the std-mutex guard across
+            // the sleep await would make the future !Send.
+            let stream_delay_copy = *self.stream_delay.lock().unwrap();
+            if let Some(d) = stream_delay_copy {
+                tokio::time::sleep(d).await;
+            }
             if let Some(msg) = self.stream_err.lock().unwrap().take() {
                 return Err(anyhow::anyhow!(msg));
             }
@@ -1449,7 +1623,23 @@ mod tests {
     /// Mock `ChatAdapter` — every method is a no-op success. The dispatch loop
     /// invokes `add_reaction` (queued 👀), `platform`, and on the error path
     /// `send_message`; nothing else needs real behavior here.
-    struct MockChatAdapter;
+    #[derive(Default)]
+    struct MockChatAdapter {
+        /// Recorded `send_message` payloads (channel_id, content) — asserts
+        /// the visible error / rejection surfaces of the blackhole fix.
+        sent: Mutex<Vec<(String, String)>>,
+    }
+
+    impl MockChatAdapter {
+        fn sent_contents(&self) -> Vec<String> {
+            self.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, c)| c.clone())
+                .collect()
+        }
+    }
 
     #[async_trait]
     impl ChatAdapter for MockChatAdapter {
@@ -1460,7 +1650,11 @@ mod tests {
             2000
         }
 
-        async fn send_message(&self, channel: &ChannelRef, _content: &str) -> Result<MessageRef> {
+        async fn send_message(&self, channel: &ChannelRef, content: &str) -> Result<MessageRef> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((channel.channel_id.clone(), content.to_string()));
             Ok(MessageRef {
                 channel: channel.clone(),
                 message_id: "mock-msg".into(),
@@ -1524,7 +1718,7 @@ mod tests {
     ) -> Vec<RecordedDispatch> {
         let mock = Arc::new(MockDispatchTarget::new());
         let target: Arc<dyn DispatchTarget> = mock.clone();
-        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter::default());
         let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(msgs.len().max(1));
         for m in msgs {
             tx.send(m).await.unwrap();
@@ -1540,6 +1734,7 @@ mod tests {
             max_batch,
             max_tokens,
             Duration::from_secs(60),
+            None,
         )
         .await;
 
@@ -1601,7 +1796,7 @@ mod tests {
     async fn consumer_dispatch_preserves_thread_route_while_refreshing_origin_event_id() {
         let mock = Arc::new(MockDispatchTarget::new());
         let target: Arc<dyn DispatchTarget> = mock.clone();
-        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter::default());
         let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(1);
 
         let mut msg = make_msg("hi", 10);
@@ -1630,6 +1825,7 @@ mod tests {
             10,
             24_000,
             Duration::from_secs(60),
+            None,
         )
         .await;
 
@@ -1657,7 +1853,7 @@ mod tests {
         // "all senders dropped" branch.
         let mock = Arc::new(MockDispatchTarget::new());
         let target: Arc<dyn DispatchTarget> = mock.clone();
-        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter::default());
         let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(1);
         let consumer = tokio::spawn(consumer_loop(
             "mock:T".into(),
@@ -1668,6 +1864,7 @@ mod tests {
             10,
             24_000,
             Duration::from_millis(50),
+            None,
         ));
         // Wait enough for the timeout branch + a tick for the task to finish.
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1695,7 +1892,7 @@ mod tests {
             BatchGrouping::Thread,
             DEFAULT_CONSUMER_IDLE_TIMEOUT,
         );
-        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter::default());
 
         let key = "mock:T".to_string();
         let parked = {
@@ -1730,5 +1927,291 @@ mod tests {
         assert_eq!(calls[0].block_count, 2);
 
         parked.abort();
+    }
+    // -----------------------------------------------------------------------
+    // Blackhole-fix regression tests (REPAIR_ORDER_routing_blackhole_20261208)
+    // -----------------------------------------------------------------------
+
+    /// The lane-stuck WARN must fire with lane identity (Gava test gap c) —
+    /// a capture subscriber exercises the real macro rather than a retype.
+    #[test]
+    fn dispatch_timeout_warn_fires_with_lane_identity() {
+        use std::io::Write as _;
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+        #[derive(Clone)]
+        struct Cap(StdArc<StdMutex<Vec<u8>>>);
+        impl std::io::Write for Cap {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = StdArc::new(StdMutex::new(Vec::new()));
+        let cap = Cap(buf.clone());
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || cap.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(sub, || {
+            warn_dispatch_timeout("discord:T99", "T99", 900);
+        });
+        let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.contains("dispatch timeout"),
+            "lane-stuck WARN must fire: {out}"
+        );
+        assert!(out.contains("discord:T99"), "lane key in WARN: {out}");
+        assert!(out.contains("900"), "timeout value in WARN: {out}");
+    }
+
+    /// Poll `cond` with 20ms steps until true or `timeout_ms` elapses.
+    async fn wait_until<F: Fn() -> bool>(cond: F, timeout_ms: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while Instant::now() < deadline {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cond()
+    }
+
+    /// Spawn `consumer_loop` against mocks with a dispatch timeout configured.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_test_consumer(
+        thread_key: &str,
+        chan: &ChannelRef,
+        rx: tokio::sync::mpsc::Receiver<BufferedMessage>,
+        target: Arc<dyn DispatchTarget>,
+        adapter: Arc<dyn ChatAdapter>,
+        max_batch: usize,
+        timeout: Option<Duration>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(consumer_loop(
+            thread_key.to_string(),
+            chan.clone(),
+            rx,
+            target,
+            adapter,
+            max_batch,
+            24_000,
+            DEFAULT_CONSUMER_IDLE_TIMEOUT,
+            timeout,
+        ))
+    }
+
+    /// Core blackhole regression: a wedged agent (stream never returns) must
+    /// not permanently sink the lane. Within the dispatch timeout the consumer
+    /// must (a) discard the poisoned session, (b) surface a visible error, and
+    /// (c) process the NEXT message normally — all without a process restart.
+    #[tokio::test]
+    async fn hung_batch_times_out_discards_session_and_lane_recovers() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        *mock.hang_stream_once.lock().unwrap() = true;
+        let target: Arc<dyn DispatchTarget> = mock.clone();
+        let adapter_impl = Arc::new(MockChatAdapter::default());
+        let adapter: Arc<dyn ChatAdapter> = adapter_impl.clone();
+        let chan = make_channel("T");
+        let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(4);
+        let handle = spawn_test_consumer(
+            "mock:T",
+            &chan,
+            rx,
+            target,
+            adapter,
+            1,
+            Some(Duration::from_millis(800)),
+        );
+
+        tx.send(make_msg("hang", 10)).await.unwrap();
+
+        // (a) discard_session fires within the timeout window.
+        let discarded = wait_until(|| !mock.discard_calls.lock().unwrap().is_empty(), 4000).await;
+        assert!(
+            discarded,
+            "discard_session never fired — lane would blackhole"
+        );
+        assert_eq!(
+            mock.discard_calls.lock().unwrap().as_slice(),
+            &[Dispatcher::session_key(&chan)]
+        );
+
+        // (b) visible timeout error surfaced to the thread.
+        let sent = adapter_impl.sent_contents();
+        assert!(
+            sent.iter().any(|c| c.contains("無回應")),
+            "no visible timeout error, got: {sent:?}"
+        );
+
+        // (c) next message dispatches normally — hang flag was consumed.
+        tx.send(make_msg("recovered", 10)).await.unwrap();
+        let recovered = wait_until(|| mock.calls().len() >= 2, 3000).await;
+        assert!(recovered, "lane did not recover after timeout");
+        drop(tx);
+        handle.abort();
+    }
+
+    /// Dual case: a slow-but-healthy agent (response at 75% of the timeout)
+    /// must NOT be killed — no discard, no error message, normal completion.
+    #[tokio::test]
+    async fn slow_healthy_agent_is_not_killed() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        *mock.stream_delay.lock().unwrap() = Some(Duration::from_millis(600));
+        let target: Arc<dyn DispatchTarget> = mock.clone();
+        let adapter_impl = Arc::new(MockChatAdapter::default());
+        let adapter: Arc<dyn ChatAdapter> = adapter_impl.clone();
+        let chan = make_channel("T");
+        let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(4);
+        let handle = spawn_test_consumer(
+            "mock:T",
+            &chan,
+            rx,
+            target,
+            adapter,
+            1,
+            Some(Duration::from_millis(800)),
+        );
+
+        tx.send(make_msg("slow", 10)).await.unwrap();
+        let done = wait_until(|| !mock.calls().is_empty(), 3000).await;
+        assert!(done);
+        // Let the (delayed) stream finish, then assert nothing was discarded
+        // and no error was surfaced.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert!(mock.discard_calls.lock().unwrap().is_empty());
+        assert!(
+            !adapter_impl
+                .sent_contents()
+                .iter()
+                .any(|c| c.contains("無回應")),
+            "healthy slow agent must not produce timeout error"
+        );
+        drop(tx);
+        handle.abort();
+    }
+
+    /// Lane-full rejection: with the lane saturated (wedged consumer), an
+    /// overflowing message is rejected VISIBLY but the healthy consumer handle
+    /// is NEVER evicted (§Full-vs-Closed strict separation).
+    #[tokio::test]
+    async fn full_lane_rejects_visibly_without_eviction() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        *mock.hang_stream_once.lock().unwrap() = true;
+        let target: Arc<dyn DispatchTarget> = mock.clone();
+        let adapter_impl = Arc::new(MockChatAdapter::default());
+        let adapter: Arc<dyn ChatAdapter> = adapter_impl.clone();
+
+        let d = Dispatcher::with_idle_timeout(
+            target,
+            1, // batch cap (Message-mode shape)
+            24_000,
+            BatchGrouping::Thread,
+            DEFAULT_CONSUMER_IDLE_TIMEOUT,
+        )
+        .with_channel_capacity(1)
+        .with_dispatch_timeout(Some(Duration::from_secs(60))); // out of test scope
+
+        let chan = make_channel("T");
+        let key = d.key("mock", "T", "u");
+
+        // Fill: first message is taken by the consumer (and hangs), second
+        // occupies the single buffer slot.
+        d.submit(
+            key.clone(),
+            chan.clone(),
+            adapter.clone(),
+            make_msg("m1", 10),
+        )
+        .await
+        .unwrap();
+        d.submit(
+            key.clone(),
+            chan.clone(),
+            adapter.clone(),
+            make_msg("m2", 10),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Third message overflows the capacity-1 channel → visible reject.
+        d.submit(
+            key.clone(),
+            chan.clone(),
+            adapter.clone(),
+            make_msg("m3", 10),
+        )
+        .await
+        .unwrap();
+        let rejected = wait_until(
+            || {
+                adapter_impl
+                    .sent_contents()
+                    .iter()
+                    .any(|c| c.contains("佇列已滿"))
+            },
+            2000,
+        )
+        .await;
+        assert!(rejected, "overflow rejection was never surfaced");
+
+        // The lane handle must NOT have been evicted — Full ≠ dead consumer.
+        assert!(
+            d.per_thread.lock().unwrap().contains_key(&key),
+            "Full rejection must never evict a live consumer"
+        );
+        d.shutdown();
+    }
+
+    /// Per-message queuing regression (Gava's cap=1 trap): in Message-mode
+    /// shape (batch cap 1) with a healthy agent, a burst of messages must ALL
+    /// be dispatched individually — none rejected — because channel capacity
+    /// is decoupled from the batch cap.
+    #[tokio::test]
+    async fn message_mode_burst_queues_without_rejection() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let target: Arc<dyn DispatchTarget> = mock.clone();
+        let adapter_impl = Arc::new(MockChatAdapter::default());
+        let adapter: Arc<dyn ChatAdapter> = adapter_impl.clone();
+
+        let d = Dispatcher::with_idle_timeout(
+            target,
+            1, // batch cap 1 = Message mode
+            24_000,
+            BatchGrouping::Thread,
+            DEFAULT_CONSUMER_IDLE_TIMEOUT,
+        )
+        .with_channel_capacity(8)
+        .with_dispatch_timeout(Some(Duration::from_secs(5)));
+
+        let chan = make_channel("T");
+        let key = d.key("mock", "T", "u");
+        for i in 0..3 {
+            d.submit(
+                key.clone(),
+                chan.clone(),
+                adapter.clone(),
+                make_msg(&format!("burst{i}"), 10),
+            )
+            .await
+            .unwrap();
+        }
+        let all_done = wait_until(|| mock.calls().len() >= 3, 3000).await;
+        assert!(all_done, "burst messages not all dispatched");
+        assert!(
+            !adapter_impl
+                .sent_contents()
+                .iter()
+                .any(|c| c.contains("佇列已滿")),
+            "healthy burst must never be rejected"
+        );
+        // Message mode: 3 separate single-message batches.
+        assert_eq!(mock.calls().len(), 3);
+        d.shutdown();
     }
 }
