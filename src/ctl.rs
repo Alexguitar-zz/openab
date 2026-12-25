@@ -173,6 +173,12 @@ pub struct RuntimeHandler {
     /// thread_id → platform mapping. Populated by `openab run` when it dispatches messages.
     registry: Arc<tokio::sync::RwLock<std::collections::HashMap<String, String>>>,
     shard: ShardSlot,
+    /// Shared adapter router — owns the session pool (`session.reset` tears down
+    /// the thread's ACP session through it).
+    router: Arc<openab_core::adapter::AdapterRouter>,
+    /// Live dispatcher registry — `session.reset` drops the thread's buffered
+    /// (queued, not yet dispatched) messages, mirroring the `/reset` slash command.
+    dispatchers: Arc<std::sync::Mutex<Vec<Arc<openab_core::dispatch::Dispatcher>>>>,
 }
 
 #[cfg(unix)]
@@ -181,8 +187,16 @@ impl RuntimeHandler {
         adapters: std::collections::HashMap<String, Arc<dyn ChatAdapter>>,
         registry: Arc<tokio::sync::RwLock<std::collections::HashMap<String, String>>>,
         shard: ShardSlot,
+        router: Arc<openab_core::adapter::AdapterRouter>,
+        dispatchers: Arc<std::sync::Mutex<Vec<Arc<openab_core::dispatch::Dispatcher>>>>,
     ) -> Self {
-        Self { adapters, registry, shard }
+        Self {
+            adapters,
+            registry,
+            shard,
+            router,
+            dispatchers,
+        }
     }
 
     /// Resolve which adapter to use for a given thread_id.
@@ -230,6 +244,90 @@ fn resolve_platform(
 impl CtlHandler for RuntimeHandler {
     async fn handle_set(&self, thread_id: Option<&str>, key: &str, value: &str) -> Response {
         match key {
+            "session.reset" => {
+                // Programmatic equivalent of the `/reset` slash command: drop the
+                // thread's buffered messages and tear down its ACP session, so the
+                // next message starts a fresh conversation. Local-only control path
+                // (Unix socket, owner-only) — same trust level as `thread.name`.
+                match value {
+                    "true" | "1" | "yes" => {}
+                    _ => {
+                        return Response {
+                            ok: false,
+                            message: format!(
+                                "invalid value: {value} (expected true to confirm reset)"
+                            ),
+                            value: None,
+                        };
+                    }
+                }
+                let Some(tid) = thread_id else {
+                    return Response {
+                        ok: false,
+                        message: "session.reset requires --thread <id>".into(),
+                        value: None,
+                    };
+                };
+                let platform = {
+                    let registry = self.registry.read().await;
+                    let platforms: Vec<String> = self.adapters.keys().cloned().collect();
+                    resolve_platform(tid, &registry, &platforms)
+                };
+                let Some(platform) = platform else {
+                    return Response {
+                        ok: false,
+                        message: "unknown thread (use --thread or register via message dispatch)"
+                            .into(),
+                        value: None,
+                    };
+                };
+                let mut dropped = 0usize;
+                if let Ok(dispatchers) = self.dispatchers.lock() {
+                    for d in dispatchers.iter() {
+                        dropped += d.cancel_buffered_thread(&platform, tid);
+                    }
+                }
+                let session_key = format!("{platform}:{tid}");
+                let result = self.router.pool().reset_session(&session_key).await;
+                let msg = match result {
+                    Ok(()) if dropped > 0 => format!(
+                        "Session reset. Dropped {dropped} buffered message(s). Start a new conversation!"
+                    ),
+                    Ok(()) => "Session reset. Start a new conversation!".to_string(),
+                    Err(_) if dropped > 0 => format!(
+                        "Dropped {dropped} buffered message(s). No active session to reset."
+                    ),
+                    Err(_) => {
+                        "No active session to reset. Start a conversation first by @mentioning the bot."
+                            .to_string()
+                    }
+                };
+                let ok = result.is_ok() || dropped > 0;
+                // Best-effort visible marker in the thread so humans see why the
+                // conversation context restarted.
+                if ok {
+                    if let Some((adapter, tid_owned)) = self.resolve(thread_id).await {
+                        let channel = ChannelRef {
+                            platform: String::new(),
+                            channel_id: tid_owned,
+                            thread_id: None,
+                            parent_id: None,
+                            origin_event_id: None,
+                        };
+                        let _ = adapter
+                            .send_message(
+                                &channel,
+                                "🔄 Session reset（控制通道）——下則訊息起為全新 session",
+                            )
+                            .await;
+                    }
+                }
+                Response {
+                    ok,
+                    message: msg,
+                    value: None,
+                }
+            }
             "thread.name" => {
                 let Some((adapter, tid)) = self.resolve(thread_id).await else {
                     return Response {
