@@ -176,12 +176,25 @@ cd openab
 
 RELEASE_NAME="my-openab"
 
+cat > config.toml <<'EOF'
+[agent]
+command = "kiro-cli"
+args = ["acp", "--trust-all-tools"]
+working_dir = "/home/agent"
+
+[gateway]
+url = "ws://localhost:8080/ws"
+platform = "telegram"
+allow_all_channels = true
+allowed_channels = []
+# Recommended: restrict to specific Telegram user IDs
+allow_all_users = false
+allowed_users = ["<YOUR_TELEGRAM_USER_ID>"]
+EOF
+
 helm upgrade --install "$RELEASE_NAME" ./charts/openab \
+  --set-file agents.kiro.configToml=./config.toml \
   --set agents.kiro.discord.enabled=false \
-  --set agents.kiro.gateway.enabled=true \
-  --set agents.kiro.gateway.deploy=false \
-  --set agents.kiro.gateway.url="ws://localhost:8080/ws" \
-  --set agents.kiro.gateway.platform=telegram \
   --set agents.kiro.extraContainers[0].name=gateway \
   --set agents.kiro.extraContainers[0].image="ghcr.io/openabdev/openab-gateway:0.4.0" \
   --set agents.kiro.extraContainers[0].env[0].name=TELEGRAM_BOT_TOKEN \
@@ -196,7 +209,7 @@ helm upgrade --install "$RELEASE_NAME" ./charts/openab \
   --namespace openab --create-namespace
 ```
 
-> **Key difference:** `gateway.deploy=false` skips the separate gateway Deployment/Service. Instead, gateway and cloudflared run as `extraContainers` sidecars in the OAB pod, communicating over `localhost`.
+> **Key difference:** the chart-managed gateway Deployment/Service stays disabled. Instead, gateway and cloudflared run as `extraContainers` sidecars in the OAB pod, communicating over `localhost`. `url`, `platform`, and identity trust are runtime config, so chart v0.10+ reads them from `configToml`; they are not live `agents.kiro.gateway.*` Helm values.
 
 ### Step 3: Authenticate the Agent
 
@@ -254,8 +267,6 @@ remove_after_reply = false
 [gateway]
 url = "ws://localhost:8080/ws"
 platform = "telegram"
-url = "ws://localhost:8080/ws"
-platform = "telegram"
 allow_all_channels = true
 allowed_channels = []
 # ⚠️ Recommended: restrict to specific Telegram user IDs
@@ -267,12 +278,22 @@ allowed_users = ["<YOUR_TELEGRAM_USER_ID>"]
 
 To limit which Telegram users can interact with the bot:
 
+Edit the `[gateway]` section in your `config.toml`:
+
+```toml
+allow_all_users = false
+allowed_users = ["<TELEGRAM_USER_ID>"]
+```
+
+Then redeploy the updated runtime config:
+
 ```bash
 helm upgrade $RELEASE_NAME ./charts/openab \
   ... \
-  --set agents.kiro.gateway.allowAllUsers=false \
-  --set-string agents.kiro.gateway.allowedUsers[0]="<TELEGRAM_USER_ID>"
+  --set-file agents.kiro.configToml=./config.toml
 ```
+
+`agents.kiro.gateway.allowAllUsers` and `agents.kiro.gateway.allowedUsers` are not live Helm values in chart v0.10+.
 
 ### Why Cloudflare Tunnel?
 

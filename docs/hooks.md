@@ -1,6 +1,6 @@
-# Lifecycle Hooks
+# Hooks
 
-OpenAB supports lifecycle hooks that run at specific points during the container lifecycle. All lifecycle phases are configured in `config.toml` under the `[hooks]` table.
+OpenAB supports lifecycle hooks that run at specific points during the container lifecycle, plus event hooks that fire when specific runtime events occur. All hook phases are configured in `config.toml` under the `[hooks]` table.
 
 > **Platform support:** Lifecycle hooks are **Unix-only** (Linux/macOS). They rely on Unix symlinks (`pre_seed` tarball extraction) and POSIX shell scripts (`pre_boot`/`pre_shutdown`), and are only ever exercised inside Linux containers. If any hook (`pre_seed`, `pre_boot`, or `pre_shutdown`) is configured while running on **Windows**, OpenAB **fails fast at startup** rather than misbehaving silently. Remove the `[hooks.*]` config to run on Windows.
 
@@ -122,6 +122,104 @@ The hooks below are **script-based** (`pre_boot`, `pre_shutdown`) and share the 
 |------|--------|----------|
 | `pre_boot` | Before agent pool creation | Bootstrap files, sync from S3, install CLIs |
 | `pre_shutdown` | After pool shutdown, before exit | Backup state, sync to S3 |
+
+## Event hook: `admission_suppressed`
+
+`admission_suppressed` is an **event hook**, not a lifecycle phase. It is invoked only when an adapter uses the opt-in admissions accounting mode (`bot_turn_accounting = "admissions"`) and the admission guard suppresses a bot-caused batch immediately before model entry.
+
+Without this hook, a suppressed batch is dropped after the guard action. With the hook configured, OpenAB first delivers a JSON copy of the suppressed batch to the hook's stdin. The hook is therefore the last chance for a deployment-specific recovery system to persist the work before it disappears.
+
+```toml
+[hooks.admission_suppressed]
+script = "/etc/openab/admission-recovery.sh"
+timeout_seconds = 10
+```
+
+### Semantics
+
+- The hook runs **synchronously** in the dispatcher before the batch is dropped. Keep it fast and use a short timeout.
+- The hook is not invoked for normal admitted batches.
+- The delivery result is always returned to the dispatcher. `on_failure` is accepted only because the field is shared with lifecycle hooks; it has no recovery semantics here.
+- OpenAB does **not** retry or spool the payload itself. If the hook fails, times out, or cannot write durably, that suppressed batch has no recovery copy.
+- `script` must be an absolute path. `inline` and `url` + `sha256` use the same validation rules as lifecycle hooks, but a local script is recommended because URL fetching adds latency to the dispatcher path.
+- For `rate_window` suppressions, `action.retry_after_secs` is the earliest safe retry delay. `no_progress` and `hard_turn_cap` suppressions should normally be surfaced for human intervention rather than automatically resubmitted.
+
+### Payload
+
+The payload is a single JSON object on stdin. OpenAB never writes the payload to logs because it contains user prompts.
+
+```json
+{
+  "schema": "openab.admission_suppressed.v1",
+  "event": "bot_admission_suppressed",
+  "occurred_at_unix": 1700000000,
+  "platform": "discord",
+  "thread_key": "discord:1234567890",
+  "session_key": "discord:1234567890",
+  "receiver_id": "bot-user-id",
+  "channel": {
+    "channel_id": "1234567890",
+    "thread_id": null,
+    "parent_id": "1111111111"
+  },
+  "action": {
+    "kind": "warn_and_stop",
+    "severity": "soft",
+    "turns": 8,
+    "user_message": "Bot turn limit reached",
+    "suppression_cause": "rate_window",
+    "retry_after_secs": 1800
+  },
+  "batch": {
+    "message_count": 1,
+    "estimated_tokens": 1200,
+    "other_bot_present": true
+  },
+  "messages": [
+    {
+      "index": 0,
+      "sender_context": {"sender_id": "other-bot", "receiver_id": "bot-user-id", "is_bot": true},
+      "sender_json": "{...}",
+      "sender_name": "OtherBot",
+      "prompt": "review this patch",
+      "text_blocks": [],
+      "omitted_image_blocks": 0,
+      "estimated_tokens": 1200,
+      "trigger_message_id": "2222222222",
+      "other_bot_present": true
+    }
+  ]
+}
+```
+
+Important fields:
+
+| Field | Meaning |
+|-------|---------|
+| `schema` | Payload schema version: `openab.admission_suppressed.v1`. |
+| `platform`, `channel`, `thread_key`, `session_key` | Routing identity for the suppressed thread/session. |
+| `receiver_id` | Bot user ID that would have received the model admission, when known. |
+| `action.kind` / `action.severity` / `action.turns` | Guard action and threshold details. |
+| `action.suppression_cause` | `rate_window`, `no_progress`, or `hard_turn_cap`. |
+| `action.retry_after_secs` | Suggested delay for rolling-window suppression; absent for non-rate suppressions. |
+| `messages[].prompt` | Exact prompt text that did not enter the model. |
+| `messages[].text_blocks` | Text attachment/STT blocks included as model evidence. |
+| `messages[].omitted_image_blocks` | Number of image blocks intentionally not copied into recovery. |
+
+Image bytes are deliberately omitted from the payload. Text prompts and transcription blocks are preserved because they are required to recover the work. Treat hook output files as sensitive user content.
+
+### Minimal durable capture example
+
+This example only captures the payload. A real deployment should additionally decide whether and when the payload may be requeued.
+
+```bash
+#!/bin/sh
+set -eu
+umask 077
+spool=/var/lib/openab/admission-suppressed
+mkdir -p "$spool"
+cat > "$spool/$(date +%s)-$$.json"
+```
 
 ## Configuration
 
@@ -345,11 +443,13 @@ These are plain environment variables — pass them however your platform inject
 
 ```bash
 helm install openab openab/openab \
-  --set agents.kiro.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.kiro.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
+  --set-file agents.kiro.configToml=./config.toml \
+  --set-literal agents.kiro.discord.botToken="$DISCORD_BOT_TOKEN" \
   --set agents.kiro.env.STATE_BUCKET="my-openab-state" \
   --set agents.kiro.env.OPENAB_AGENT_NAME="bot1"
 ```
+
+`config.toml` is where adapter behavior such as `allowed_channels` is defined; Helm only wires the token and plain environment variables here.
 
 **Helm (`values.yaml`):**
 

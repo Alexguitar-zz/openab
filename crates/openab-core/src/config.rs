@@ -322,6 +322,12 @@ pub struct HooksConfig {
     pub pre_seed: Option<PreSeedConfig>,
     pub pre_boot: Option<HookConfig>,
     pub pre_shutdown: Option<HookConfig>,
+    /// Event hook invoked when the admission-aware bot guard suppresses a
+    /// dispatcher batch before model entry. The serialized suppressed batch is
+    /// written to the hook's stdin as JSON. Unlike lifecycle hooks, this hook's
+    /// delivery result is always surfaced to the dispatcher; `on_failure` is
+    /// therefore not meaningful for recovery delivery.
+    pub admission_suppressed: Option<HookConfig>,
 }
 
 impl HooksConfig {
@@ -492,6 +498,38 @@ fn default_echo_transcript() -> bool {
     false
 }
 
+/// Selects what `max_bot_turns` counts.
+///
+/// - `Messages` (default): legacy per-transport-message ingest accounting.
+///   Every bot-authored message counts before platform self-checks, preserving
+///   the behavior of existing deployments.
+/// - `Admissions`: opt-in model-admission accounting. The dispatcher evaluates
+///   each bot-caused batch immediately before it enters the model, so passive
+///   bot chatter, a bot's own output, and multi-message batching/chunking do
+///   not consume the budget. Fresh artifact/test/verdict evidence resets the
+///   no-progress streak; a rolling hourly admission cap remains available as a
+///   burn-rate fuse.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BotTurnAccounting {
+    #[default]
+    Messages,
+    Admissions,
+}
+
+impl<'de> Deserialize<'de> for BotTurnAccounting {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        match s.to_lowercase().replace('-', "_").as_str() {
+            "messages" | "message" | "legacy" => Ok(Self::Messages),
+            "admissions" | "admission" | "model_admissions" => Ok(Self::Admissions),
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["messages", "admissions"],
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct DiscordConfig {
     pub bot_token: String,
@@ -521,9 +559,18 @@ pub struct DiscordConfig {
     #[serde(default)]
     pub allow_user_messages: AllowUsers,
     /// Max consecutive bot turns (without human intervention) before throttling.
-    /// Human message resets the counter. Default: 100.
+    /// Human message resets the counter. Default: 100. In `Admissions` mode
+    /// this is the consecutive no-progress model-admission limit.
     #[serde(default = "default_max_bot_turns")]
     pub max_bot_turns: u32,
+    /// What `max_bot_turns` counts. Default `messages` preserves legacy
+    /// ingest-time behavior; `admissions` counts bot-caused model batches.
+    #[serde(default)]
+    pub bot_turn_accounting: BotTurnAccounting,
+    /// Admissions mode only: maximum bot-caused model admissions per rolling
+    /// hour in one thread. `0` (default) disables this additional rate fuse.
+    #[serde(default)]
+    pub max_bot_admissions_per_hour: u32,
     /// Role IDs that trigger the bot (same as direct @mention).
     /// When a message mentions a role in this list, it is treated as a bot trigger.
     /// Empty (default) = role mentions do not trigger the bot.
@@ -609,9 +656,18 @@ pub struct SlackConfig {
     #[serde(default)]
     pub allow_user_messages: AllowUsers,
     /// Max consecutive bot turns (without human intervention) before throttling.
-    /// Human message resets the counter. Default: 100.
+    /// Human message resets the counter. Default: 100. In `Admissions` mode
+    /// this is the consecutive no-progress model-admission limit.
     #[serde(default = "default_max_bot_turns")]
     pub max_bot_turns: u32,
+    /// What `max_bot_turns` counts. Default `messages` preserves legacy
+    /// ingest-time behavior; `admissions` counts bot-caused model batches.
+    #[serde(default)]
+    pub bot_turn_accounting: BotTurnAccounting,
+    /// Admissions mode only: maximum bot-caused model admissions per rolling
+    /// hour in one thread. `0` (default) disables this additional rate fuse.
+    #[serde(default)]
+    pub max_bot_admissions_per_hour: u32,
     /// Message dispatch mode. Default: per-message.
     #[serde(default)]
     pub message_processing_mode: MessageProcessingMode,
@@ -1759,7 +1815,64 @@ async fn load_config_from_url(url: &str) -> anyhow::Result<Config> {
     parse_config(&raw, url)
 }
 
+/// Reject bot-turn admission keys in positions where serde would silently
+/// ignore them. These controls are adapter-local; a root-level key or a
+/// camelCase adapter key looks plausible but has never been read, so accepting
+/// it would leave operators with a false sense of loop protection.
+fn reject_dead_bot_turn_keys(raw: &toml::Value, source: &str) -> anyhow::Result<()> {
+    let Some(root) = raw.as_table() else {
+        return Ok(());
+    };
+
+    const DEAD_CAMEL_KEYS: &[&str] = &[
+        "maxBotTurns",
+        "botTurnAccounting",
+        "maxBotAdmissionsPerHour",
+    ];
+    const DEAD_ROOT_KEYS: &[&str] = &[
+        "max_bot_turns",
+        "bot_turn_accounting",
+        "max_bot_admissions_per_hour",
+        "maxBotTurns",
+        "botTurnAccounting",
+        "maxBotAdmissionsPerHour",
+    ];
+
+    for key in DEAD_ROOT_KEYS {
+        if root.contains_key(*key) {
+            anyhow::bail!(
+                "failed to parse config from {source}: `{key}` at TOML root is a dead field; configure bot-turn admission controls under [discord] and/or [slack] using snake_case keys"
+            );
+        }
+    }
+
+    if root.contains_key("admissions") {
+        anyhow::bail!(
+            "failed to parse config from {source}: `[admissions]` is not a supported config section; configure bot-turn admission controls under [discord] and/or [slack]"
+        );
+    }
+
+    for platform in ["discord", "slack"] {
+        let Some(adapter) = root.get(platform).and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for key in DEAD_CAMEL_KEYS {
+            if adapter.contains_key(*key) {
+                anyhow::bail!(
+                    "failed to parse config from {source}: `[{platform}].{key}` is a dead camelCase field; use snake_case bot-turn admission keys instead"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn parse_config_inner(expanded: &str, source: &str) -> anyhow::Result<Config> {
+    let raw_value: toml::Value = toml::from_str(expanded)
+        .map_err(|e| anyhow::anyhow!("failed to parse config from {source}: {e}"))?;
+    reject_dead_bot_turn_keys(&raw_value, source)?;
+
     let mut config: Config = toml::from_str(expanded)
         .map_err(|e| anyhow::anyhow!("failed to parse config from {source}: {e}"))?;
 
@@ -2980,6 +3093,138 @@ message_processing_mode = "bogus"
 command = "echo"
 "#;
         assert!(parse_config(toml, "test").is_err());
+    }
+
+    #[test]
+    fn bot_turn_accounting_defaults_to_legacy_messages() {
+        let cfg = parse_config(MINIMAL_TOML, "test").unwrap();
+        let discord = cfg.discord.unwrap();
+        assert_eq!(discord.bot_turn_accounting, BotTurnAccounting::Messages);
+        assert_eq!(discord.max_bot_admissions_per_hour, 0);
+    }
+
+    #[test]
+    fn bot_turn_accounting_admissions_parse_for_discord_and_slack() {
+        let toml = r#"
+[discord]
+bot_token = "t"
+bot_turn_accounting = "admissions"
+max_bot_turns = 8
+max_bot_admissions_per_hour = 24
+
+[slack]
+bot_token = "xoxb-test"
+app_token = "xapp-test"
+bot_turn_accounting = "model_admissions"
+max_bot_admissions_per_hour = 12
+
+[agent]
+command = "echo"
+"#;
+        let cfg = parse_config(toml, "test").unwrap();
+        let discord = cfg.discord.unwrap();
+        assert_eq!(discord.bot_turn_accounting, BotTurnAccounting::Admissions);
+        assert_eq!(discord.max_bot_turns, 8);
+        assert_eq!(discord.max_bot_admissions_per_hour, 24);
+        let slack = cfg.slack.unwrap();
+        assert_eq!(slack.bot_turn_accounting, BotTurnAccounting::Admissions);
+        assert_eq!(slack.max_bot_admissions_per_hour, 12);
+    }
+
+    #[test]
+    fn root_level_bot_turn_admission_keys_fail_closed() {
+        for key in [
+            "max_bot_turns",
+            "bot_turn_accounting",
+            "max_bot_admissions_per_hour",
+            "maxBotTurns",
+            "botTurnAccounting",
+            "maxBotAdmissionsPerHour",
+        ] {
+            let toml = format!(
+                r#"{key} = 8
+
+[discord]
+bot_token = "t"
+
+[agent]
+command = "echo"
+"#
+            );
+            let err = parse_config(&toml, "test").unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("dead field") && msg.contains("[discord]"),
+                "unexpected error for {key}: {msg}"
+            );
+        }
+
+        let admissions_table = r#"
+[admissions]
+bot_turn_accounting = "admissions"
+
+[discord]
+bot_token = "t"
+
+[agent]
+command = "echo"
+"#;
+        let err = parse_config(admissions_table, "test").unwrap_err();
+        assert!(format!("{err:#}").contains("`[admissions]` is not a supported"));
+    }
+
+    #[test]
+    fn camel_case_adapter_bot_turn_keys_fail_closed() {
+        for (platform, extra) in [("discord", ""), ("slack", "app_token = \"xapp-test\"\n")] {
+            for key in [
+                "maxBotTurns",
+                "botTurnAccounting",
+                "maxBotAdmissionsPerHour",
+            ] {
+                let toml = format!(
+                    r#"[{platform}]
+bot_token = "t"
+{extra}{key} = 8
+
+[agent]
+command = "echo"
+"#
+                );
+                let err = parse_config(&toml, "test").unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("dead") && msg.contains("camelCase"),
+                    "unexpected error for {platform}.{key}: {msg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bot_turn_accounting_legacy_aliases_parse_and_unknown_errors() {
+        let legacy = r#"
+[discord]
+bot_token = "t"
+bot_turn_accounting = "legacy"
+
+[agent]
+command = "echo"
+"#;
+        let cfg = parse_config(legacy, "test").unwrap();
+        assert_eq!(
+            cfg.discord.unwrap().bot_turn_accounting,
+            BotTurnAccounting::Messages
+        );
+
+        let bad = r#"
+[discord]
+bot_token = "t"
+bot_turn_accounting = "bogus"
+
+[agent]
+command = "echo"
+"#;
+        assert!(parse_config(bad, "test").is_err());
     }
 
     #[test]

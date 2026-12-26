@@ -53,3 +53,23 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "was removed in chart v0.10.0"
+
+  - it: fails fast when discord maxBotTurns is set as a dead Helm value
+    set:
+      agents.kiro.configToml: |
+        [discord]
+        bot_token = "${DISCORD_BOT_TOKEN}"
+      agents.kiro.discord.maxBotTurns: 32
+    asserts:
+      - failedTemplate:
+          errorPattern: "dead field"
+
+  - it: fails fast when slack admissions keys are set as dead Helm values
+    set:
+      agents.kiro.configToml: |
+        [slack]
+        bot_token = "${SLACK_BOT_TOKEN}"
+      agents.kiro.slack.botTurnAccounting: "admissions"
+    asserts:
+      - failedTemplate:
+          errorPattern: "bot_turn_accounting"

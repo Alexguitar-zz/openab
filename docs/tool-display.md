@@ -11,11 +11,21 @@ tool_display = "full"   # full | compact | none
 
 ### Helm
 
+Chart v0.10+ does not render `agents.<name>.reactions` into runtime config. Put the setting in `configToml` instead:
+
 ```yaml
 agents:
   kiro:
-    reactions:
-      toolDisplay: "full"   # full | compact | none
+    configToml: |
+      [discord]
+      bot_token = "${DISCORD_BOT_TOKEN}"
+
+      [agent]
+      command = "kiro-cli"
+      args = ["acp", "--trust-all-tools"]
+
+      [reactions]
+      tool_display = "full"   # full | compact | none
 ```
 
 ## Modes

@@ -17,49 +17,52 @@ This page highlights commonly used values and deployment patterns. For the compl
 
 ### Agent values
 
-Each agent lives under `agents.<name>`.
+Each agent lives under `agents.<name>`. Chart v0.10+ separates **runtime config**
+from **Kubernetes wiring**:
+
+- Runtime `config.toml` content must be supplied with `configToml` or `configUrl`.
+- Adapter behavior keys (`allowed_channels`, `allow_bot_messages`,
+  `trusted_bot_ids`, `allow_user_messages`, bot-turn settings, pool, reactions,
+  STT behavior, cron, hooks, etc.) belong inside `configToml` in snake_case.
+- The small set of camelCase adapter values below is only used by the chart to
+  inject secrets/environment variables. It is not serialized into `config.toml`.
 
 | Value | Description | Default |
 |-------|-------------|---------|
-| `discord.botToken` | Discord bot token for the agent. | `""` |
-| `discord.allowedChannels` | Channel allowlist. Use `--set-string` for Discord IDs. | `["YOUR_CHANNEL_ID"]` |
-| `discord.allowedUsers` | User allowlist. Empty = allow all users by default. Use `--set-string` for Discord IDs. | `[]` |
-| `discord.allowDm` | Whether the Discord bot responds to direct messages. | `false` |
-| `discord.allowBotMessages` | Controls whether bot messages can trigger replies. | `"off"` |
-| `discord.trustedBotIds` | Optional bot ID allowlist when bot-message replies are enabled. | `[]` |
-| `slack.enabled` | Enable the Slack adapter for the agent. | `false` |
+| `configToml` | Verbatim `config.toml` content mounted into the pod. Required unless `configUrl` is set. Prefer `--set-file agents.<name>.configToml=./config.toml` for real files. | `""` |
+| `configUrl` | Remote config URL passed to `openab run -c`; skips the ConfigMap mount. Required unless `configToml` is set. | `""` |
+| `agentsMd` | Contents of `AGENTS.md` mounted into the working directory (not used with `configUrl`). | `""` |
+| `discord.enabled` | Enables chart-side Discord token env wiring. The `[discord]` adapter itself must still be configured in `configToml`. | `true` |
+| `discord.botToken` | Discord bot token used to create/mount the `discord-bot-token` secret key. Prefer external secret management for production. | `""` |
+| `slack.enabled` | Enables chart-side Slack token env wiring. The `[slack]` adapter itself must still be configured in `configToml`. | `false` |
 | `slack.botToken` | Slack Bot User OAuth token. | `""` |
 | `slack.appToken` | Slack App-Level token for Socket Mode. | `""` |
-| `slack.existingSecret` | Name of a pre-existing K8s Secret containing `slack-bot-token` and `slack-app-token`. When set, `botToken`/`appToken` above are ignored and the chart skips creating those keys. Enables External Secrets Operator / Vault / SealedSecrets workflows. | `""` |
-| `slack.allowedChannels` | Slack channel allowlist. Empty means allow all channels by default. | `[]` |
-| `slack.allowedUsers` | Slack user allowlist. Empty means allow all users by default. | `[]` |
+| `slack.existingSecret` | Existing Secret containing `slack-bot-token` and `slack-app-token`; when set, inline Slack tokens are ignored. | `""` |
+| `stt.enabled` | Enables chart-side STT API-key env wiring. STT behavior belongs in `[stt]` inside `configToml`. | `false` |
+| `stt.apiKey` | API key injected as `STT_API_KEY`. | `""` |
+| `gateway.enabled` | Enables chart-side gateway token env wiring and, when `deploy=true`, the gateway Deployment/Service. Gateway adapter behavior belongs in `configToml`. | `false` |
+| `gateway.deploy` | Deploy the gateway Deployment and Service. | `true` |
+| `gateway.serviceAccountName` | Existing ServiceAccount attached to the gateway pod. Empty preserves the Kubernetes default identity and does not inherit per-agent or chart-global values. | `""` |
+| `secretEnv` | Additional `{name, secretName, secretKey}` env injections, typically for API keys referenced as `${VAR}` in `configToml`. | `[]` |
+| `image` | Optional per-agent image override. Empty auto-resolves to `ghcr.io/openabdev/openab:<appVersion>-<agent>`. | `""` |
 | `nameOverride` | Override this agent's generated resource name. | `""` |
 | `workingDir` | Working directory and HOME inside the container. | `"/home/agent"` |
-| `env` | Inline environment variables passed to the agent process. | `{}` |
+| `env` | Inline environment variables passed to the OpenAB process. | `{}` |
 | `envFrom` | Additional environment sources from existing Secrets or ConfigMaps. | `[]` |
-| `pool.maxSessions` | Maximum concurrent ACP sessions for the agent. | `10` |
-| `pool.sessionTtlHours` | Idle session TTL in hours. | `24` |
-| `reactions.enabled` | Enable status reactions. | `true` |
-| `reactions.removeAfterReply` | Remove status reactions after the agent replies. | `false` |
-| `reactions.toolDisplay` | Tool display verbosity: `full`, `compact`, or `none`. | `"full"` |
-| `stt.enabled` | Enable voice-message speech-to-text. | `false` |
-| `stt.apiKey` | API key for the speech-to-text provider. | `""` |
-| `stt.model` | STT model name. | `"whisper-large-v3-turbo"` |
-| `stt.baseUrl` | STT API base URL. | `"https://api.groq.com/openai/v1"` |
-| `gateway.enabled` | Enable the gateway config block for webhook-based platforms. | `false` |
-| `gateway.deploy` | Deploy the gateway Deployment and Service. | `true` |
-| `gateway.serviceAccountName` | Existing ServiceAccount attached to the gateway pod. Empty preserves the Kubernetes default identity and does not inherit per-agent or chart-global values. The chart does not create or annotate the ServiceAccount. | `""` |
-| `cron.usercronEnabled` | Enable user-provided cron configuration. | `false` |
-| `cronjobs` | Config-driven scheduled messages for an agent. | `[]` |
 | `persistence.enabled` | Enable persistent storage for auth and settings. | `true` |
 | `persistence.existingClaim` | Reuse an existing PVC instead of creating one. | `""` |
-| `agentsMd` | Contents of `AGENTS.md` mounted into the working directory. | `""` |
-| `serviceAccountName` | Per-agent ServiceAccount name. When set (non-empty), fully overrides chart-global `serviceAccountName`. Useful when only some agents need a dedicated SA. | `""` |
-| `imagePullSecrets` | Per-agent image pull secrets. When set, fully overrides chart-global `imagePullSecrets`. Useful when only some agents pull from a private registry. | `[]` |
+| `serviceAccountName` | Per-agent ServiceAccount name; fully overrides chart-global `serviceAccountName`. | `""` |
+| `imagePullSecrets` | Per-agent image pull secrets; fully overrides chart-global `imagePullSecrets`. | `[]` |
 | `extraInitContainers` | Additional init containers for the agent pod. | `[]` |
 | `extraContainers` | Additional sidecar containers for the agent pod. | `[]` |
 | `extraVolumeMounts` | Additional volume mounts for the main agent container. | `[]` |
 | `extraVolumes` | Additional volumes for the agent pod. | `[]` |
+
+The chart intentionally fails fast when bot-turn keys such as `maxBotTurns`,
+`botTurnAccounting`, or their snake_case spellings are placed under
+`agents.<name>.discord` or `agents.<name>.slack`: those keys would be dead.
+Write `max_bot_turns`, `bot_turn_accounting`, and `max_bot_admissions_per_hour`
+inside `configToml` instead.
 
 ## Examples
 
@@ -69,7 +72,7 @@ Each agent lives under `agents.<name>`.
 helm install prod openab/openab \
   --set fullnameOverride=my-openab \
   --set-literal agents.kiro.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.kiro.discord.allowedChannels[0]=YOUR_CHANNEL_ID'
+  --set-file agents.kiro.configToml=./config.toml
 ```
 
 This makes generated resource names use `my-openab` (for example `my-openab-kiro`) instead of the default `prod-openab`.
@@ -93,7 +96,7 @@ This is useful for credentials such as `GH_TOKEN` without storing them directly 
 ```bash
 helm install openab openab/openab \
   --set-literal agents.kiro.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.kiro.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
+  --set-file agents.kiro.configToml=./config.toml \
   --set-file agents.kiro.agentsMd=./AGENTS.md
 ```
 
@@ -115,4 +118,6 @@ See [`docs/migrate-to-configtoml.md`](../../docs/migrate-to-configtoml.md) for a
 
 ### Discord ID precision warning
 
-Discord IDs must be set with `--set-string`, not `--set`. Otherwise Helm may coerce them into numbers and lose precision.
+Discord channel/user/role IDs belong in `configToml` as TOML strings. If you
+still pass any numeric-looking value through Helm itself, use `--set-string`,
+not `--set`; otherwise Helm may coerce it into a number and lose precision.

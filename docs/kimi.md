@@ -66,6 +66,7 @@ agents:
     workingDir: /home/node
     configToml: |
       [discord]
+      bot_token = "${DISCORD_BOT_TOKEN}"
       allowed_channels = ["YOUR_CHANNEL_ID"]
 
       [agent]
@@ -74,7 +75,7 @@ agents:
       working_dir = "/home/node"
 ```
 
-For a complete deployment, inject `DISCORD_BOT_TOKEN` through a Secret and enable a persistent volume. Discord IDs should be passed with Helm's `--set-string` option when setting them on the command line.
+For a complete deployment, inject `DISCORD_BOT_TOKEN` through a Secret and enable a persistent volume. Channel IDs inside `configToml` are TOML strings, so they are not subject to Helm numeric coercion.
 
 ## Model providers
 

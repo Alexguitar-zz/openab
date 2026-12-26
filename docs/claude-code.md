@@ -25,14 +25,27 @@ environment before spawning it.
 ## Helm Install
 
 ```bash
+cat > config.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+allowed_channels = ["YOUR_CHANNEL_ID"]
+
+[agent]
+command = "claude-agent-acp"
+args = []
+working_dir = "/home/node"
+EOF
+
 helm install openab openab/openab \
   --set agents.kiro.enabled=false \
-  --set agents.claude.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.claude.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
+  --set-file agents.claude.configToml=./config.toml \
+  --set-literal agents.claude.discord.botToken="$DISCORD_BOT_TOKEN" \
   --set agents.claude.command=claude-agent-acp \
   --set agents.claude.workingDir=/home/node \
   --set image.tag=beta
 ```
+
+`agents.claude.command` is metadata used by the chart notes; runtime behavior is authoritative in `config.toml`.
 
 > Set `agents.kiro.enabled=false` to disable the default Kiro agent.
 

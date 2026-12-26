@@ -54,16 +54,27 @@ Generate a [fine-grained personal access token](https://github.com/settings/pers
 Inject it as an env var in your Helm chart (add the last line):
 
 ```bash
+cat > config.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+allowed_channels = ["YOUR_CHANNEL_ID"]
+
+[agent]
+command = "copilot"
+args = ["--acp", "--stdio"]
+working_dir = "/home/node"
+inherit_env = ["COPILOT_GITHUB_TOKEN"]
+EOF
+
 helm install openab-copilot openab/openab \
   --set agents.kiro.enabled=false \
-  --set agents.copilot.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.copilot.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
+  --set-file agents.copilot.configToml=./config.toml \
+  --set-literal agents.copilot.discord.botToken="$DISCORD_BOT_TOKEN" \
   --set agents.copilot.discord.enabled=true \
   --set agents.copilot.command=copilot \
-  --set 'agents.copilot.args={--acp,--stdio}' \
   --set agents.copilot.persistence.enabled=true \
   --set agents.copilot.workingDir=/home/node \
-  --set 'agents.copilot.env.COPILOT_GITHUB_TOKEN=github_pat_YOUR_TOKEN_HERE'  # optional
+  --set-literal 'agents.copilot.env.COPILOT_GITHUB_TOKEN=github_pat_YOUR_TOKEN_HERE'  # optional
 ```
 
 > **Note**: `COPILOT_GITHUB_TOKEN` is only required if you want to authenticate the Copilot subscription via a fine-grained PAT without running `copilot login`, or if you plan to use `gh auth login` with a different user for git operations. If you only have one GitHub account, you can skip this and use `copilot login` instead (see below).
@@ -123,18 +134,31 @@ Scenario 2: Different users (split auth)
 ## Helm Install
 
 ```bash
+cat > config.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+allowed_channels = ["YOUR_CHANNEL_ID"]
+
+[agent]
+command = "copilot"
+args = ["--acp", "--stdio"]
+working_dir = "/home/node"
+inherit_env = ["COPILOT_GITHUB_TOKEN"]
+EOF
+
 helm install openab-copilot openab/openab \
   --set agents.kiro.enabled=false \
+  --set-file agents.copilot.configToml=./config.toml \
   --set agents.copilot.discord.enabled=true \
-  --set agents.copilot.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.copilot.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
+  --set-literal agents.copilot.discord.botToken="$DISCORD_BOT_TOKEN" \
   --set agents.copilot.command=copilot \
-  --set 'agents.copilot.args={--acp,--stdio}' \
   --set agents.copilot.persistence.enabled=true \
   --set agents.copilot.workingDir=/home/node \
-  --set 'agents.copilot.env.COPILOT_GITHUB_TOKEN=github_pat_YOUR_TOKEN_HERE' \
+  --set-literal 'agents.copilot.env.COPILOT_GITHUB_TOKEN=github_pat_YOUR_TOKEN_HERE' \
   --set image.tag=beta
 ```
+
+`agents.copilot.command` is chart-notes metadata only. The runtime command, args, channel allowlist, and `inherit_env` wiring are authoritative in `config.toml`.
 
 > `COPILOT_GITHUB_TOKEN` is optional — see Authentication section below.
 

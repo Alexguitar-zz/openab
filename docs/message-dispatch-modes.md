@@ -87,16 +87,24 @@ max_batch_tokens = 24000               # soft token cap per ACP turn (batched mo
 
 ### Helm values
 
+Chart v0.10+ does not render dispatch behavior from Helm values. Put the same snake_case keys in `configToml` (or `configUrl`):
+
 ```yaml
 agents:
   kiro:
-    discord:
-      messageProcessingMode: "per-lane"
-      maxBufferedMessages: 10
-      maxBatchTokens: 24000
+    configToml: |
+      [discord]
+      bot_token = "${DISCORD_BOT_TOKEN}"
+      message_processing_mode = "per-lane"
+      max_buffered_messages = 10
+      max_batch_tokens = 24000
+
+      [agent]
+      command = "kiro-cli"
+      args = ["acp", "--trust-all-tools"]
 ```
 
-The same fields are available under `slack:` and `gateway:` sections.
+Use the corresponding `[slack]` or `[gateway]` section for those adapters.
 
 ## How It Works — ASCII Diagrams
 

@@ -33,17 +33,31 @@ The image installs `opencode-ai` globally via npm on `node:<NODE22_VERSION>-trix
 ## Helm Install
 
 ```bash
+cat > config.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+allowed_channels = ["YOUR_CHANNEL_ID"]
+
+[agent]
+command = "opencode"
+args = ["acp"]
+working_dir = "/home/node"
+
+[pool]
+max_sessions = 3
+EOF
+
 helm install openab openab/openab \
   --set agents.kiro.enabled=false \
+  --set-file agents.opencode.configToml=./config.toml \
   --set agents.opencode.enabled=true \
   --set agents.opencode.command=opencode \
-  --set 'agents.opencode.args={acp}' \
-  --set agents.opencode.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.opencode.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
+  --set-literal agents.opencode.discord.botToken="$DISCORD_BOT_TOKEN" \
   --set agents.opencode.workingDir=/home/node \
-  --set agents.opencode.pool.maxSessions=3 \
   --set image.tag=beta
 ```
+
+`agents.opencode.command` is chart-notes metadata only; runtime command, args, pool sizing, and adapter behavior are authoritative in `config.toml`.
 
 > Set `agents.kiro.enabled=false` to disable the default Kiro agent.
 

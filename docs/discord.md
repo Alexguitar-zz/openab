@@ -288,15 +288,40 @@ Multiple bots can share the same Discord channel. Each bot only responds to its 
 ### Helm example
 
 ```bash
+cat > config-kiro.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+allowed_channels = ["CHANNEL_ID"]
+
+[agent]
+command = "kiro-cli"
+args = ["acp", "--trust-all-tools"]
+working_dir = "/home/agent"
+EOF
+
+cat > config-dealer.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+allowed_channels = ["CHANNEL_ID"]
+
+[agent]
+command = "kiro-cli"
+args = ["acp", "--trust-all-tools"]
+working_dir = "/home/agent"
+EOF
+
 helm install openab openab/openab \
-  --set agents.kiro.discord.botToken="$BOT_A_TOKEN" \
-  --set-string 'agents.kiro.discord.allowedChannels[0]=CHANNEL_ID' \
-  --set agents.dealer.discord.botToken="$BOT_B_TOKEN" \
-  --set-string 'agents.dealer.discord.allowedChannels[0]=CHANNEL_ID' \
+  --set image.tag=beta \
+  --set-file agents.kiro.configToml=./config-kiro.toml \
+  --set-literal agents.kiro.discord.botToken="$BOT_A_TOKEN" \
+  --set-file agents.dealer.configToml=./config-dealer.toml \
+  --set-literal agents.dealer.discord.botToken="$BOT_B_TOKEN" \
   --set agents.dealer.discord.enabled=true \
   --set agents.dealer.command=kiro-cli \
-  --set 'agents.dealer.args={acp,--trust-all-tools}'
+  --set agents.dealer.image=ghcr.io/openabdev/openab:beta-kiro
 ```
+
+`agents.dealer.command` is chart-notes metadata only. Runtime command, args, and channel allowlists are authoritative in each `configToml` file. Because `dealer` is a custom agent key rather than a published image variant, the example explicitly reuses the `beta-kiro` image.
 
 ### Known limitations
 
@@ -353,18 +378,20 @@ allow_bot_messages = "mentions"
 
 ### Bot turn limits
 
-To prevent runaway bot-to-bot loops, OpenAB enforces two layers of protection:
+To prevent runaway bot-to-bot loops, OpenAB enforces soft and hard protection. The default accounting mode is intentionally backward-compatible:
 
-- **Soft limit** (`max_bot_turns`, default: 100) — total bot messages in a thread without human intervention. When reached, the bot sends a one-time warning and stops responding. A human message in the thread resets the counter.
-- **Hard limit** (1000, not configurable) — cap on consecutive bot messages in `allow_bot_messages = "all"` mode. When reached, bot-to-bot conversation stops until a human replies.
+- **Legacy `messages` accounting** (`bot_turn_accounting = "messages"`, default) — counts every bot-authored transport message before platform self-filtering. In this mode the bot's own replies and Discord/Slack chunking also consume the budget.
+- **Opt-in `admissions` accounting** (`bot_turn_accounting = "admissions"`) — counts only bot-caused batches that are about to enter the model. One merged batch costs one admission even if several transport messages were combined; passive chatter and the bot's own output do not cost anything merely because they appeared in the thread.
 
-Both limits count **all** bot messages in the thread, including the bot's own replies. In a two-bot ping-pong with `max_bot_turns = 100`, each bot sends ~50 messages before the limit triggers.
+In admissions mode, `max_bot_turns` is the consecutive **no-progress** bot-admission limit. Fresh artifact paths, commit IDs, test results, explicit verdicts, task-completion evidence, or completion claims reset that streak; repeating the same evidence fingerprint does not. A human message in the thread resets the guard. `max_bot_admissions_per_hour` can additionally cap admitted bot-caused model turns in a rolling one-hour window (`0` means disabled). A compiled-in hard cap of 1000 consecutive bot admissions remains enforced.
 
-Warning messages are sent exactly once (on the exact threshold hit) to prevent warnings from ping-ponging between bots.
+Warning messages are sent exactly once at the threshold to prevent warnings from ping-ponging between bots.
 
 ```toml
 [discord]
-max_bot_turns = 200               # default is 100
+bot_turn_accounting = "admissions"
+max_bot_turns = 32                 # consecutive no-progress bot admissions
+max_bot_admissions_per_hour = 80   # optional rolling burn-rate fuse; 0 disables
 ```
 
 ### Ice-breaking: teaching bots who's in the room
@@ -389,16 +416,34 @@ See [multi-agent.md](multi-agent.md) for detailed examples.
 
 ## Helm Values
 
-```bash
-helm install openab openab/openab \
-  --set agents.kiro.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.kiro.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
-  --set agents.kiro.discord.allowBotMessages=off \
-  --set agents.kiro.discord.allowUserMessages=involved \
-  --set-string 'agents.kiro.discord.allowedRoleIds[0]=YOUR_ROLE_ID'
+Chart v0.10+ passes `config.toml` through verbatim. Discord behavior keys such
+as `allow_bot_messages`, `allow_user_messages`, `allowed_channels`, and bot-turn
+admission control belong inside `agents.<name>.configToml`; they are not rendered
+from camelCase `agents.<name>.discord.*` values.
+
+```yaml
+agents:
+  kiro:
+    secretEnv:
+      - name: DISCORD_BOT_TOKEN
+        secretName: openab-secrets
+        secretKey: discord-bot-token
+    configToml: |
+      [discord]
+      bot_token = "${DISCORD_BOT_TOKEN}"
+      allowed_channels = ["YOUR_CHANNEL_ID"]
+      allow_bot_messages = "off"
+      allow_user_messages = "involved"
+      allowed_role_ids = ["YOUR_ROLE_ID"]
+
+      [agent]
+      command = "kiro-cli"
+      args = ["acp", "--trust-all-tools"]
 ```
 
-⚠️ Use `--set-string` for channel/user/role IDs to avoid float64 precision loss.
+Because IDs now live in TOML strings rather than Helm values, Helm's float64
+`--set` precision-loss trap no longer applies to them. Use `--set-string` only
+for remaining numeric-looking Helm values.
 
 ---
 

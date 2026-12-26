@@ -59,16 +59,28 @@ The auth token is stored under `~/.cursor/` and persisted across pod restarts vi
 ## Helm Install
 
 ```bash
+cat > config.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+allowed_channels = ["YOUR_CHANNEL_ID"]
+
+[agent]
+command = "cursor-agent"
+args = ["acp"]
+working_dir = "/home/agent"
+EOF
+
 helm install openab openab/openab \
   --set agents.kiro.enabled=false \
-  --set agents.cursor.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.cursor.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
+  --set-file agents.cursor.configToml=./config.toml \
+  --set-literal agents.cursor.discord.botToken="$DISCORD_BOT_TOKEN" \
   --set agents.cursor.command=cursor-agent \
-  --set 'agents.cursor.args={acp}' \
   --set agents.cursor.persistence.enabled=true \
   --set agents.cursor.workingDir=/home/agent \
   --set image.tag=beta
 ```
+
+`agents.cursor.command` is chart-notes metadata only; runtime behavior is authoritative in `config.toml`.
 
 ### Image Tag
 

@@ -150,22 +150,30 @@ Cron failures are **fire-and-forget** — they log but never block the main even
 
 ## 5. Helm Values Mapping
 
+The original Helm-rendered mapping was superseded by chart v0.10. Cron entries
+are runtime configuration and are written directly in `configToml` (or a remote
+`configUrl` document), not in an `agents.<name>.cronjobs` Helm value:
+
 ```yaml
 # values.yaml
 agents:
   kiro:
-    cronjobs:
-      - schedule: "0 9 * * 1-5"
-        channel: "123456789"
-        message: "summarize yesterday's merged PRs"
-        platform: "discord"
-      - schedule: "0 0 * * 0"
-        channel: "123456789"
-        message: "generate weekly status report"
-        platform: "discord"
-```
+    configToml: |
+      [[cron.jobs]]
+      schedule = "0 9 * * 1-5"
+      channel = "123456789"
+      message = "summarize yesterday's merged PRs"
+      platform = "discord"
 
-Rendered into `config.toml` via the existing Helm ConfigMap template.
+      [[cron.jobs]]
+      schedule = "0 0 * * 0"
+      channel = "123456789"
+      message = "generate weekly status report"
+      platform = "discord"
+
+      [agent]
+      command = "kiro-cli"
+```
 
 ---
 

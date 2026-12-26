@@ -19,7 +19,10 @@ use tracing::{debug, error, info, info_span, warn};
 
 use crate::acp::ContentBlock;
 use crate::adapter::{AdapterRouter, ChannelRef, ChatAdapter, MessageRef};
-use crate::config::ReactionsConfig;
+use crate::bot_turns::{
+    AdmissionEvent, AdmissionSuppressionCause, BotAdmissionGuard, TurnAction, TurnSeverity,
+};
+use crate::config::{HookConfig, ReactionsConfig};
 use crate::error_display::format_user_error;
 use crate::reactions::StatusReactionController;
 
@@ -268,6 +271,14 @@ pub struct Dispatcher {
     max_batch_tokens: usize,
     grouping: BatchGrouping,
     idle_timeout: Duration,
+    /// Optional admission-aware bot guard. `None` preserves legacy adapter-side
+    /// message counting; `Some` moves bot accounting to the model-admission
+    /// boundary where one batch is one unit of cost.
+    bot_admission_guard: Option<Arc<tokio::sync::Mutex<BotAdmissionGuard>>>,
+    /// Optional deployment-specific recovery hook for batches suppressed by
+    /// the admission guard. The hook receives the full batch as JSON on stdin;
+    /// OpenAB core deliberately does not know any deployment-specific queue.
+    admission_suppressed_hook: Option<Arc<HookConfig>>,
 }
 
 impl Dispatcher {
@@ -289,7 +300,29 @@ impl Dispatcher {
             max_batch_tokens,
             grouping,
             idle_timeout,
+            bot_admission_guard: None,
+            admission_suppressed_hook: None,
         }
+    }
+
+    /// Attach an admission-aware bot guard shared with the platform adapter.
+    /// The same guard must receive human-message resets from ingest so passive
+    /// human interventions open a fresh causal segment even when the human
+    /// message itself is not admitted to the model.
+    pub fn with_bot_admission_guard(
+        mut self,
+        guard: Arc<tokio::sync::Mutex<BotAdmissionGuard>>,
+    ) -> Self {
+        self.bot_admission_guard = Some(guard);
+        self
+    }
+
+    /// Attach a recovery hook for admission-suppressed batches. The hook is
+    /// invoked synchronously before the batch is dropped; failure is logged as
+    /// a recovery failure because the suppressed turn never reaches the model.
+    pub fn with_admission_suppressed_hook(mut self, hook: HookConfig) -> Self {
+        self.admission_suppressed_hook = Some(Arc::new(hook));
+        self
     }
 
     /// Build the dispatcher key for a `(platform, thread_id, sender_id)` tuple.
@@ -340,6 +373,8 @@ impl Dispatcher {
         let target = Arc::clone(&self.target);
         let max_tokens = self.max_batch_tokens;
         let idle_timeout = self.idle_timeout;
+        let bot_admission_guard = self.bot_admission_guard.clone();
+        let admission_suppressed_hook = self.admission_suppressed_hook.clone();
 
         // Pre-fetch a generation in case we end up inserting a fresh handle.
         // Wasted if the entry already exists; generations need only be monotonic.
@@ -372,6 +407,8 @@ impl Dispatcher {
                     cap,
                     max_tokens,
                     idle_timeout,
+                    bot_admission_guard.clone(),
+                    admission_suppressed_hook.clone(),
                 ));
                 ThreadHandle {
                     tx,
@@ -417,6 +454,8 @@ impl Dispatcher {
                         cap,
                         max_tokens,
                         idle_timeout,
+                        bot_admission_guard.clone(),
+                        admission_suppressed_hook.clone(),
                     ));
                     ThreadHandle {
                         tx,
@@ -555,6 +594,8 @@ async fn consumer_loop(
     max_batch: usize,
     max_tokens: usize,
     idle_timeout: Duration,
+    bot_admission_guard: Option<Arc<tokio::sync::Mutex<BotAdmissionGuard>>>,
+    admission_suppressed_hook: Option<Arc<HookConfig>>,
 ) {
     // `pending` holds a message that exceeded the token cap for the current batch;
     // it becomes the first message of the next batch, preserving FIFO.
@@ -610,6 +651,107 @@ async fn consumer_loop(
         // an earlier co-mentioned message's streaming suppression (#1653).
         let bot_present = batch.iter().any(|m| m.other_bot_present);
 
+        if let Some(guard) = &bot_admission_guard {
+            let session_key = Dispatcher::session_key(&thread_channel);
+            let events: Vec<AdmissionEvent> =
+                batch.iter().map(admission_event_from_buffered).collect();
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let decision = {
+                let mut guard = guard.lock().await;
+                guard.classify_batch_detailed(&session_key, &events, now_unix)
+            };
+            let action = decision.action.clone();
+            if !matches!(action, TurnAction::Continue) {
+                if let Some(hook) = &admission_suppressed_hook {
+                    let payload = admission_suppression_payload(
+                        &thread_key,
+                        &session_key,
+                        &thread_channel,
+                        &action,
+                        decision.suppression_cause,
+                        decision.retry_after_secs,
+                        &batch,
+                        bot_present,
+                        now_unix,
+                    );
+                    match serde_json::to_vec(&payload) {
+                        Ok(bytes) => {
+                            if let Err(e) = crate::hooks::run_hook_with_input_strict(
+                                "admission_suppressed",
+                                hook.as_ref(),
+                                Some(bytes),
+                            )
+                            .await
+                            {
+                                error!(
+                                    thread_key = %thread_key,
+                                    session_key = %session_key,
+                                    error = %e,
+                                    "admission suppression recovery hook failed; suppressed batch has no model admission"
+                                );
+                            } else {
+                                info!(
+                                    thread_key = %thread_key,
+                                    session_key = %session_key,
+                                    "admission-suppressed batch delivered to recovery hook"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            error!(
+                                thread_key = %thread_key,
+                                session_key = %session_key,
+                                error = %e,
+                                "failed to serialize admission-suppressed batch for recovery"
+                            );
+                        }
+                    }
+                } else {
+                    warn!(
+                        thread_key = %thread_key,
+                        session_key = %session_key,
+                        "bot admission guard suppressed a batch with no recovery hook configured"
+                    );
+                }
+            }
+            match action {
+                TurnAction::Continue => {}
+                TurnAction::SilentStop => {
+                    info!(
+                        thread_key = %thread_key,
+                        session_key = %session_key,
+                        "bot admission guard suppressed batch silently"
+                    );
+                    continue;
+                }
+                TurnAction::WarnAndStop {
+                    severity,
+                    turns,
+                    user_message,
+                } => {
+                    match severity {
+                        TurnSeverity::Hard => warn!(
+                            thread_key = %thread_key,
+                            session_key = %session_key,
+                            turns,
+                            "bot admission guard hard limit reached"
+                        ),
+                        TurnSeverity::Soft => info!(
+                            thread_key = %thread_key,
+                            session_key = %session_key,
+                            turns,
+                            "bot admission guard soft limit reached"
+                        ),
+                    }
+                    let _ = adapter.send_message(&thread_channel, &user_message).await;
+                    continue;
+                }
+            }
+        }
+
         dispatch_batch(
             &thread_key,
             &thread_channel,
@@ -620,6 +762,155 @@ async fn consumer_loop(
         )
         .await;
     }
+}
+
+/// Convert one buffered arrival into the platform-agnostic evidence needed by
+/// the admission guard. `sender_json` is produced internally by the adapters;
+/// malformed/missing bot flags are treated as bot-authored (fail-closed for a
+/// cost guard) rather than allowing a serialization bug to bypass protection.
+fn admission_event_from_buffered(msg: &BufferedMessage) -> AdmissionEvent {
+    let parsed = serde_json::from_str::<serde_json::Value>(&msg.sender_json).ok();
+    let is_bot = parsed
+        .as_ref()
+        .and_then(|v| v.get("is_bot"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let sender_id = parsed
+        .as_ref()
+        .and_then(|v| v.get("sender_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let receiver_id = parsed
+        .as_ref()
+        .and_then(|v| v.get("receiver_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    // Include text attachment/STT metadata in the evidence input. Attachment-only
+    // turns can still enter the model, and their text blocks are part of what the
+    // model actually receives; ignoring them would both undercount cost and hide
+    // legitimate artifact/test evidence carried by files. Image bytes themselves
+    // stay excluded, but image filename/URL metadata is a text block and remains.
+    let mut evidence_text = msg.prompt.clone();
+    for block in &msg.extra_blocks {
+        if let ContentBlock::Text { text } = block {
+            if !text.is_empty() {
+                if !evidence_text.is_empty() {
+                    evidence_text.push('\n');
+                }
+                evidence_text.push_str(text);
+            }
+        }
+    }
+    AdmissionEvent::new(is_bot, evidence_text, sender_id, receiver_id)
+}
+
+/// Build the platform-neutral recovery payload for a suppressed batch. Image
+/// bytes are deliberately omitted; text attachments/STT transcripts are part
+/// of the prompt evidence and are preserved. Raw sender context is retained
+/// for forensic/schema-forward compatibility, while common fields are also
+/// denormalised for simple shell/Python recovery bridges.
+fn admission_suppression_payload(
+    thread_key: &str,
+    session_key: &str,
+    thread_channel: &ChannelRef,
+    action: &TurnAction,
+    suppression_cause: Option<AdmissionSuppressionCause>,
+    retry_after_secs: Option<u64>,
+    batch: &[BufferedMessage],
+    bot_present: bool,
+    now_unix: u64,
+) -> serde_json::Value {
+    let (kind, severity, turns, user_message) = match action {
+        TurnAction::Continue => ("continue", None, None, None),
+        TurnAction::SilentStop => ("silent_stop", None, None, None),
+        TurnAction::WarnAndStop {
+            severity,
+            turns,
+            user_message,
+        } => (
+            "warn_and_stop",
+            Some(match severity {
+                TurnSeverity::Soft => "soft",
+                TurnSeverity::Hard => "hard",
+            }),
+            Some(*turns),
+            Some(user_message.as_str()),
+        ),
+    };
+
+    let messages: Vec<serde_json::Value> = batch
+        .iter()
+        .enumerate()
+        .map(|(index, msg)| {
+            let sender_context = serde_json::from_str::<serde_json::Value>(&msg.sender_json).ok();
+            let text_blocks: Vec<&str> = msg
+                .extra_blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } if !text.is_empty() => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let omitted_image_blocks = msg
+                .extra_blocks
+                .iter()
+                .filter(|block| matches!(block, ContentBlock::Image { .. }))
+                .count();
+            serde_json::json!({
+                "index": index,
+                "sender_context": sender_context,
+                "sender_json": &msg.sender_json,
+                "sender_name": &msg.sender_name,
+                "prompt": &msg.prompt,
+                "text_blocks": text_blocks,
+                "omitted_image_blocks": omitted_image_blocks,
+                "estimated_tokens": msg.estimated_tokens,
+                "trigger_message_id": &msg.trigger_msg.message_id,
+                "other_bot_present": msg.other_bot_present,
+            })
+        })
+        .collect();
+
+    let receiver_id = batch
+        .iter()
+        .filter_map(|msg| serde_json::from_str::<serde_json::Value>(&msg.sender_json).ok())
+        .filter_map(|ctx| {
+            ctx.get("receiver_id")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .find(|id| !id.is_empty());
+
+    serde_json::json!({
+        "schema": "openab.admission_suppressed.v1",
+        "event": "bot_admission_suppressed",
+        "occurred_at_unix": now_unix,
+        "platform": &thread_channel.platform,
+        "thread_key": thread_key,
+        "session_key": session_key,
+        "receiver_id": receiver_id,
+        "channel": {
+            "channel_id": &thread_channel.channel_id,
+            "thread_id": &thread_channel.thread_id,
+            "parent_id": &thread_channel.parent_id,
+        },
+        "action": {
+            "kind": kind,
+            "severity": severity,
+            "turns": turns,
+            "user_message": user_message,
+            "suppression_cause": suppression_cause.map(|cause| cause.as_str()),
+            "retry_after_secs": retry_after_secs,
+        },
+        "batch": {
+            "message_count": batch.len(),
+            "estimated_tokens": batch.iter().map(|msg| msg.estimated_tokens).sum::<usize>(),
+            "other_bot_present": bot_present,
+        },
+        "messages": messages,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -912,6 +1203,23 @@ mod tests {
         } else {
             panic!("expected Text prompt block");
         }
+    }
+
+    #[test]
+    fn admission_event_includes_text_attachment_evidence_but_not_image_bytes() {
+        let mut msg = make_actor_msg("", 1, true);
+        msg.extra_blocks = vec![
+            ContentBlock::Text {
+                text: "updated crates/openab-core/src/bot_turns.rs".into(),
+            },
+            ContentBlock::Image {
+                media_type: "image/png".into(),
+                data: "base64-image-bytes".into(),
+            },
+        ];
+        let event = admission_event_from_buffered(&msg);
+        assert!(event.text.contains("crates/openab-core/src/bot_turns.rs"));
+        assert!(!event.text.contains("base64-image-bytes"));
     }
 
     #[test]
@@ -1538,6 +1846,20 @@ mod tests {
         }
     }
 
+    /// Admission-guard test fixture with an explicit authorship bit. Production
+    /// adapters always serialize `SenderContext.is_bot`; the compact legacy
+    /// `make_msg` fixture intentionally omits optional context fields.
+    fn make_actor_msg(prompt: &str, tokens: usize, is_bot: bool) -> BufferedMessage {
+        let mut msg = make_msg(prompt, tokens);
+        msg.sender_json = format!(
+            r#"{{"schema":"openab.sender.v1","sender_id":"{}","sender_name":"{}","is_bot":{},"receiver_id":"bot-self"}}"#,
+            if is_bot { "bot-a" } else { "human-u" },
+            if is_bot { "bot-a" } else { "human-u" },
+            is_bot,
+        );
+        msg
+    }
+
     /// Pre-load `msgs` into a fresh mpsc, drop the sender, and run
     /// `consumer_loop` to completion. Returns the recorded dispatches.
     async fn run_consumer_with_messages(
@@ -1563,6 +1885,8 @@ mod tests {
             max_batch,
             max_tokens,
             Duration::from_secs(60),
+            None,
+            None,
         )
         .await;
 
@@ -1678,6 +2002,8 @@ mod tests {
             10,
             24_000,
             Duration::from_secs(60),
+            None,
+            None,
         )
         .await;
 
@@ -1716,6 +2042,8 @@ mod tests {
             10,
             24_000,
             Duration::from_millis(50),
+            None,
+            None,
         ));
         // Wait enough for the timeout branch + a tick for the task to finish.
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -1726,6 +2054,275 @@ mod tests {
         // No dispatches should have been recorded.
         assert!(mock.calls().is_empty());
         drop(tx);
+    }
+
+    #[tokio::test]
+    async fn admission_guard_counts_multi_message_batch_once() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let target: Arc<dyn DispatchTarget> = mock.clone();
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let guard = Arc::new(tokio::sync::Mutex::new(BotAdmissionGuard::new(2, 0)));
+        let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(10);
+
+        // Preload three transport messages before the consumer starts so the
+        // greedy drain must merge them into one model admission.
+        for prompt in ["chunk one", "chunk two", "chunk three"] {
+            tx.send(make_actor_msg(prompt, 10, true)).await.unwrap();
+        }
+        let consumer = tokio::spawn(consumer_loop(
+            "mock:T".into(),
+            make_channel("T"),
+            rx,
+            target,
+            adapter,
+            10,
+            24_000,
+            Duration::from_secs(60),
+            Some(guard),
+            None,
+        ));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            mock.calls().len(),
+            1,
+            "the merged transport messages must enter the model once"
+        );
+
+        // Soft limit is two no-progress admissions. If the first batch had been
+        // charged per transport message, it would already have been suppressed;
+        // because it was charged once, the second batch is still admitted and
+        // only the third evidence-free batch is stopped.
+        tx.send(make_actor_msg("second batch", 10, true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            mock.calls().len(),
+            2,
+            "the second no-progress admission is exactly at the configured budget"
+        );
+        tx.send(make_actor_msg("third batch", 10, true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            mock.calls().len(),
+            2,
+            "the first admission beyond the no-progress budget must stop before model entry"
+        );
+
+        drop(tx);
+        consumer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_guard_fresh_evidence_resets_then_repeated_no_progress_stops() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let target: Arc<dyn DispatchTarget> = mock.clone();
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let guard = Arc::new(tokio::sync::Mutex::new(BotAdmissionGuard::new(1, 0)));
+        let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(10);
+        let consumer = tokio::spawn(consumer_loop(
+            "mock:T".into(),
+            make_channel("T"),
+            rx,
+            target,
+            adapter,
+            10,
+            24_000,
+            Duration::from_secs(60),
+            Some(guard),
+            None,
+        ));
+
+        for prompt in [
+            "investigating, no evidence yet",
+            "Result: PASS\ncargo test passed: 3 passed",
+            "continuing implementation",
+        ] {
+            tx.send(make_actor_msg(prompt, 10, true)).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            mock.calls().len(),
+            3,
+            "fresh verdict/test evidence must reset the no-progress streak"
+        );
+
+        tx.send(make_actor_msg("still no new evidence", 10, true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            mock.calls().len(),
+            3,
+            "a second consecutive evidence-free admission must be suppressed"
+        );
+
+        drop(tx);
+        consumer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_guard_human_batch_resets_and_allows_next_bot_admission() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let target: Arc<dyn DispatchTarget> = mock.clone();
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let guard = Arc::new(tokio::sync::Mutex::new(BotAdmissionGuard::new(1, 0)));
+        let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(10);
+        let consumer = tokio::spawn(consumer_loop(
+            "mock:T".into(),
+            make_channel("T"),
+            rx,
+            target,
+            adapter,
+            10,
+            24_000,
+            Duration::from_secs(60),
+            Some(guard),
+            None,
+        ));
+
+        tx.send(make_actor_msg("first bot turn", 10, true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        tx.send(make_actor_msg("second bot turn", 10, true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            mock.calls().len(),
+            1,
+            "the second consecutive no-progress bot admission is suppressed"
+        );
+
+        tx.send(make_actor_msg("human reset", 10, false))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        tx.send(make_actor_msg("post-reset bot turn", 10, true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        assert_eq!(
+            mock.calls().len(),
+            3,
+            "human intervention must reset the guard and the next bot admission must enter the model"
+        );
+
+        drop(tx);
+        consumer.await.unwrap();
+    }
+
+    #[test]
+    fn admission_suppression_payload_preserves_prompt_and_route_without_images() {
+        let mut msg = make_actor_msg("recover this exact prompt", 42, true);
+        msg.extra_blocks = vec![
+            ContentBlock::Text {
+                text: "transcribed attachment text".into(),
+            },
+            ContentBlock::Image {
+                media_type: "image/png".into(),
+                data: "not-recovered-bytes".into(),
+            },
+        ];
+        let channel = ChannelRef {
+            platform: "discord".into(),
+            channel_id: "thread-1".into(),
+            thread_id: None,
+            parent_id: Some("parent-1".into()),
+            origin_event_id: None,
+        };
+        let payload = admission_suppression_payload(
+            "discord:thread-1",
+            "discord:thread-1",
+            &channel,
+            &TurnAction::WarnAndStop {
+                severity: TurnSeverity::Soft,
+                turns: 2,
+                user_message: "warning".into(),
+            },
+            Some(AdmissionSuppressionCause::NoProgress),
+            None,
+            &[msg],
+            true,
+            1_700_000_000,
+        );
+
+        assert_eq!(payload["schema"], "openab.admission_suppressed.v1");
+        assert_eq!(payload["platform"], "discord");
+        assert_eq!(payload["channel"]["channel_id"], "thread-1");
+        assert_eq!(payload["channel"]["parent_id"], "parent-1");
+        assert_eq!(payload["action"]["kind"], "warn_and_stop");
+        assert_eq!(payload["action"]["severity"], "soft");
+        assert_eq!(payload["action"]["suppression_cause"], "no_progress");
+        assert_eq!(payload["receiver_id"], "bot-self");
+        assert_eq!(
+            payload["messages"][0]["prompt"],
+            "recover this exact prompt"
+        );
+        assert_eq!(
+            payload["messages"][0]["text_blocks"][0],
+            "transcribed attachment text"
+        );
+        assert_eq!(payload["messages"][0]["omitted_image_blocks"], 1);
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(
+            !serialized.contains("not-recovered-bytes"),
+            "image bytes must not be copied into recovery payloads"
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_suppressed_batch_is_delivered_to_recovery_hook() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let target: Arc<dyn DispatchTarget> = mock.clone();
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let guard = Arc::new(tokio::sync::Mutex::new(BotAdmissionGuard::new(1, 0)));
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("suppressed.json");
+        let hook = HookConfig {
+            script: None,
+            inline: Some(format!("#!/bin/sh\ncat > '{}'\n", out.display())),
+            url: None,
+            sha256: None,
+            timeout_seconds: 5,
+            on_failure: crate::config::OnFailure::Warn,
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(10);
+        let consumer = tokio::spawn(consumer_loop(
+            "mock:T".into(),
+            make_channel("T"),
+            rx,
+            target,
+            adapter,
+            10,
+            24_000,
+            Duration::from_secs(60),
+            Some(guard),
+            Some(Arc::new(hook)),
+        ));
+
+        tx.send(make_actor_msg("first admitted bot turn", 10, true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        tx.send(make_actor_msg("suppressed follow-up work", 10, true))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(tx);
+        consumer.await.unwrap();
+
+        assert_eq!(mock.calls().len(), 1, "only the first batch may enter the model");
+        let payload: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(out).unwrap()).unwrap();
+        assert_eq!(payload["schema"], "openab.admission_suppressed.v1");
+        assert_eq!(payload["messages"][0]["prompt"], "suppressed follow-up work");
+        assert_eq!(payload["receiver_id"], "bot-self");
     }
 
     #[tokio::test]

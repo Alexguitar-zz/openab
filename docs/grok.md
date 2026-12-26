@@ -13,17 +13,28 @@ The image pulls a pinned `grok` binary from xAI's public artifacts bucket and ve
 ## Helm Install
 
 ```bash
+cat > config.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+allowed_channels = ["YOUR_CHANNEL_ID"]
+
+[agent]
+command = "grok"
+args = ["agent", "stdio"]
+working_dir = "/home/agent"
+EOF
+
 helm install openab openab/openab \
   --set agents.kiro.enabled=false \
+  --set-file agents.grok.configToml=./config.toml \
   --set agents.grok.discord.enabled=true \
-  --set agents.grok.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.grok.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
+  --set-literal agents.grok.discord.botToken="$DISCORD_BOT_TOKEN" \
   --set agents.grok.command=grok \
-  --set-string 'agents.grok.args[0]=agent' \
-  --set-string 'agents.grok.args[1]=stdio' \
   --set agents.grok.workingDir=/home/agent \
   --set image.tag=beta
 ```
+
+`agents.grok.command` is metadata used by the chart notes for authentication hints; the runtime command, args, channel allowlist, and other behavior are authoritative in `config.toml`.
 
 > Set `agents.kiro.enabled=false` to disable the default Kiro agent.
 

@@ -232,26 +232,38 @@ All failures are **fail-closed** — openab will not start with unresolved secre
 
 ## 5. Helm Chart Integration
 
+Chart v0.10+ does not render a dedicated `secrets.*` values tree. If this
+feature is implemented, operators write the runtime configuration directly in
+`configToml` (or `configUrl`) using the TOML schema:
+
 ```yaml
 # values.yaml
-secrets:
-  enabled: true
-  aws:
-    region: ""              # defaults to pod's region
-    endpointUrl: ""         # optional VPC endpoint
-  exec:
-    timeoutSeconds: 10
-  refs:
-    discord_token: "aws-sm://openab/prod#discord_bot_token"
-    openai_key: "aws-sm://openab/prod#openai_api_key"
+agents:
+  kiro:
+    serviceAccountName: openab-secrets-reader
+    configToml: |
+      [secrets.aws]
+      endpoint_url = ""        # optional LocalStack / VPC endpoint
+
+      [secrets.exec]
+      timeout_seconds = 10
+
+      [secrets.refs]
+      discord_token = "aws-sm://openab/prod#discord_bot_token"
+      openai_key = "aws-sm://openab/prod#openai_api_key"
+
+      [agent]
+      command = "kiro-cli"
 ```
 
-The chart renders these into the `[secrets.refs]` section of the generated `config.toml`.
-
-For AWS, the chart should include a `ServiceAccount` annotation for IRSA:
+For AWS IRSA, provision and annotate the ServiceAccount out of band, then
+reference it with `serviceAccountName` or `agents.<name>.serviceAccountName`:
 
 ```yaml
-serviceAccount:
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openab-secrets-reader
   annotations:
     eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/openab-secrets-reader
 ```

@@ -62,14 +62,22 @@ docker build -f Dockerfile.pi -t openab-pi:latest .
 ```yaml
 agents:
   pi:
-    discord:
-      enabled: true
-      allowedChannels:
-        - "YOUR_CHANNEL_ID"
-    command: pi-acp
+    command: pi-acp       # chart-notes/auth-hint metadata only
     workingDir: /home/node
     image: "ghcr.io/openabdev/openab:beta-pi"
+    discord:
+      enabled: true       # token/env wiring only; provide botToken or secretEnv
+    configToml: |
+      [discord]
+      bot_token = "${DISCORD_BOT_TOKEN}"
+      allowed_channels = ["YOUR_CHANNEL_ID"]
+
+      [agent]
+      command = "pi-acp"
+      working_dir = "/home/node"
 ```
+
+Runtime adapter behavior and agent args belong inside `configToml`; `agents.pi.command` only helps the chart notes choose the right authentication hint.
 
 ## Authentication
 

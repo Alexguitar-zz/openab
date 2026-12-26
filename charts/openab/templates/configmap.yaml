@@ -1,5 +1,16 @@
 {{- range $name, $cfg := .Values.agents }}
 {{- if ne (include "openab.agentEnabled" $cfg) "false" }}
+{{- $deadBotTurnKeys := list "maxBotTurns" "max_bot_turns" "botTurnAccounting" "bot_turn_accounting" "maxBotAdmissionsPerHour" "max_bot_admissions_per_hour" }}
+{{- range $platform := list "discord" "slack" }}
+{{- $adapter := index $cfg $platform }}
+{{- if $adapter }}
+{{- range $key := $deadBotTurnKeys }}
+{{- if hasKey $adapter $key }}
+{{- fail (printf "agents.%s.%s.%s is not rendered by chart v0.10+ and would be a dead field. Configure bot-turn admission control inside agents.%s.configToml using snake_case keys: bot_turn_accounting, max_bot_turns, max_bot_admissions_per_hour." $name $platform $key $name) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- if not $cfg.configUrl }}
 {{- $d := dict "ctx" $ "agent" $name "cfg" $cfg }}
 ---

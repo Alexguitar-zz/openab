@@ -2,6 +2,7 @@ use crate::config::{HookConfig, OnFailure};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::PathBuf;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tracing::{error, info, warn};
 
@@ -11,14 +12,54 @@ const MAX_SCRIPT_SIZE: usize = 1024 * 1024;
 /// Run a hook. Returns Ok(()) if the hook succeeds or is not configured.
 /// Returns Err only if on_failure=abort and the hook fails.
 pub async fn run_hook(name: &str, hook: &HookConfig) -> anyhow::Result<()> {
+    run_hook_with_input(name, hook, None).await
+}
+
+/// Run a hook with an optional byte payload on the child's stdin.
+///
+/// The payload is never logged. `on_failure` has the usual lifecycle-hook
+/// semantics: warn converts failures into Ok after logging them.
+pub async fn run_hook_with_input(
+    name: &str,
+    hook: &HookConfig,
+    input: Option<Vec<u8>>,
+) -> anyhow::Result<()> {
+    run_hook_impl(name, hook, input, true).await
+}
+
+/// Run a hook with an optional stdin payload, returning failures regardless of
+/// `on_failure`. Event hooks whose payload is the only recovery copy need the
+/// raw delivery result; there is no process startup to abort, so the caller
+/// decides how to log or compensate.
+pub async fn run_hook_with_input_strict(
+    name: &str,
+    hook: &HookConfig,
+    input: Option<Vec<u8>>,
+) -> anyhow::Result<()> {
+    run_hook_impl(name, hook, input, false).await
+}
+
+async fn run_hook_impl(
+    name: &str,
+    hook: &HookConfig,
+    input: Option<Vec<u8>>,
+    respect_on_failure: bool,
+) -> anyhow::Result<()> {
     info!(hook = name, "running hook");
 
     let resolved = match resolve_script(name, hook).await {
         Ok(r) => r,
-        Err(e) => return handle_failure(name, hook.on_failure, e),
+        Err(e) => {
+            return if respect_on_failure {
+                handle_failure(name, hook.on_failure, e)
+            } else {
+                error!(hook = name, error = %e, "hook failed");
+                Err(e)
+            };
+        }
     };
 
-    let result = execute(&resolved.path, hook.timeout_seconds).await;
+    let result = execute(&resolved.path, hook.timeout_seconds, input).await;
 
     // Clean up temp files
     if resolved.temp {
@@ -30,7 +71,14 @@ pub async fn run_hook(name: &str, hook: &HookConfig) -> anyhow::Result<()> {
             info!(hook = name, "hook completed successfully");
             Ok(())
         }
-        Err(e) => handle_failure(name, hook.on_failure, e),
+        Err(e) => {
+            if respect_on_failure {
+                handle_failure(name, hook.on_failure, e)
+            } else {
+                error!(hook = name, error = %e, "hook failed");
+                Err(e)
+            }
+        }
     }
 }
 
@@ -151,9 +199,18 @@ async fn fetch_and_verify(url: &str, expected_hex: &str) -> anyhow::Result<Strin
     Ok(String::from_utf8(body.to_vec())?)
 }
 
-async fn execute(path: &PathBuf, timeout_secs: u64) -> anyhow::Result<()> {
+async fn execute(
+    path: &PathBuf,
+    timeout_secs: u64,
+    input: Option<Vec<u8>>,
+) -> anyhow::Result<()> {
     let mut cmd = Command::new(path);
     cmd.env_clear();
+    if input.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
 
     // Baseline env (same as agent subprocess)
     if let Ok(v) = std::env::var("HOME") {
@@ -204,29 +261,59 @@ async fn execute(path: &PathBuf, timeout_secs: u64) -> anyhow::Result<()> {
     }
 
     let mut child = cmd.spawn()?;
+    let input_writer = match (child.stdin.take(), input) {
+        (Some(mut stdin), Some(bytes)) => Some(tokio::spawn(async move {
+            stdin.write_all(&bytes).await?;
+            stdin.shutdown().await?;
+            Ok::<(), std::io::Error>(())
+        })),
+        _ => None,
+    };
 
-    if timeout_secs == 0 {
-        let status = child.wait().await?;
-        if !status.success() {
-            anyhow::bail!("hook exited with {status}");
-        }
-        return Ok(());
-    }
-
-    let timeout = std::time::Duration::from_secs(timeout_secs);
-    match tokio::time::timeout(timeout, child.wait()).await {
-        Ok(Ok(status)) => {
-            if !status.success() {
-                anyhow::bail!("hook exited with {status}");
+    let wait_result = if timeout_secs == 0 {
+        child.wait().await.map_err(|e| anyhow::anyhow!("hook process error: {e}"))
+    } else {
+        let timeout = std::time::Duration::from_secs(timeout_secs);
+        match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(Ok(status)) => Ok(status),
+            Ok(Err(e)) => Err(anyhow::anyhow!("hook process error: {e}")),
+            Err(_) => {
+                if let Some(writer) = &input_writer {
+                    writer.abort();
+                }
+                let _ = child.kill().await;
+                anyhow::bail!("hook timed out after {timeout_secs}s");
             }
-            Ok(())
         }
-        Ok(Err(e)) => anyhow::bail!("hook process error: {e}"),
-        Err(_) => {
-            let _ = child.kill().await;
-            anyhow::bail!("hook timed out after {timeout_secs}s");
+    };
+
+    let status = match wait_result {
+        Ok(status) => status,
+        Err(e) => {
+            if let Some(writer) = &input_writer {
+                writer.abort();
+            }
+            return Err(e);
+        }
+    };
+
+    let input_result = if let Some(writer) = input_writer {
+        Some(writer.await)
+    } else {
+        None
+    };
+
+    if !status.success() {
+        anyhow::bail!("hook exited with {status}");
+    }
+    if let Some(result) = input_result {
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => anyhow::bail!("failed to write hook stdin: {e}"),
+            Err(e) => anyhow::bail!("hook stdin writer failed: {e}"),
         }
     }
+    Ok(())
 }
 
 fn handle_failure(name: &str, policy: OnFailure, err: anyhow::Error) -> anyhow::Result<()> {
@@ -421,5 +508,40 @@ mod tests {
         let cfg: crate::config::Config = toml::from_str(toml_str).unwrap();
         assert!(cfg.hooks.pre_boot.is_none());
         assert!(cfg.hooks.pre_shutdown.is_none());
+        assert!(cfg.hooks.admission_suppressed.is_none());
+    }
+
+    #[test]
+    fn config_parses_admission_suppressed_hook() {
+        let toml_str = "[agent]\ncommand = \"echo\"\n\n[hooks.admission_suppressed]\nscript = \"/tmp/recovery.sh\"\ntimeout_seconds = 5\n";
+        let cfg: crate::config::Config = toml::from_str(toml_str).unwrap();
+        let hook = cfg.hooks.admission_suppressed.unwrap();
+        assert_eq!(hook.script.as_deref(), Some("/tmp/recovery.sh"));
+        assert_eq!(hook.timeout_seconds, 5);
+    }
+
+    #[tokio::test]
+    async fn run_hook_delivers_input_to_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("payload.json");
+        let hook = HookConfig {
+            script: None,
+            inline: Some(format!("#!/bin/sh\ncat > '{}'\n", out.display())),
+            url: None,
+            sha256: None,
+            timeout_seconds: 5,
+            on_failure: OnFailure::Abort,
+        };
+        let result = run_hook_with_input_strict(
+            "admission_suppressed",
+            &hook,
+            Some(br#"{"schema":"test"}"#.to_vec()),
+        )
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(
+            std::fs::read_to_string(out).unwrap(),
+            r#"{"schema":"test"}"#
+        );
     }
 }

@@ -20,20 +20,30 @@ The image installs `@google/gemini-cli` globally via npm.
 ## Helm Install
 
 ```bash
+cat > config.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+allowed_channels = ["YOUR_CHANNEL_ID"]
+
+[agent]
+command = "gemini"
+args = ["--acp"]
+working_dir = "/home/node"
+EOF
+
 helm install openab openab/openab \
   --set agents.kiro.enabled=false \
+  --set-file agents.gemini.configToml=./config.toml \
   --set agents.gemini.discord.enabled=true \
-  --set agents.gemini.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.gemini.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
+  --set-literal agents.gemini.discord.botToken="$DISCORD_BOT_TOKEN" \
   --set agents.gemini.command=gemini \
-  --set agents.gemini.args='{--acp}' \
   --set agents.gemini.workingDir=/home/node \
   --set image.tag=beta
 ```
 
 > Set `agents.kiro.enabled=false` to disable the default Kiro agent.
 > 
-> (Optional) `agents.gemini.args='{--acp}'` could be modified as `{--model,gemini-3-pro-preview,--acp}` if specific model is required. Otherwise, the default value will be 'Auto (Gemini 3)'.
+> (Optional) change `args` in `config.toml` to `["--model", "gemini-3-pro-preview", "--acp"]` if a specific model is required. Otherwise, the default value will be 'Auto (Gemini 3)'. `agents.gemini.command` is chart-notes metadata only.
 
 ### Image Tag
 

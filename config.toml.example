@@ -18,6 +18,9 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
                                      # "mentions" = always require @mention
 # allow_dm = false                     # true = respond to Discord DMs; false (default) = ignore DMs
                                        # allowed_users still applies in DMs
+# max_bot_turns = 100                  # soft cap on consecutive bot turns per thread (human msg resets)
+# bot_turn_accounting = "messages"     # "messages" (legacy default) | "admissions" (count model admissions)
+# max_bot_admissions_per_hour = 0      # admissions mode only; 0 disables rolling hourly admission fuse
 
 # [slack]
 # bot_token = "${SLACK_BOT_TOKEN}"     # Bot User OAuth Token (xoxb-...)
@@ -34,6 +37,8 @@ allowed_channels = ["1234567890"]       # ↑ omitted + non-empty list → auto-
                                         # "multibot-mentions" = like "involved", but require @mention
                                         #   once another bot has posted in the thread
 # max_bot_turns = 100                  # soft cap on consecutive bot turns per thread (human msg resets)
+# bot_turn_accounting = "messages"     # "messages" (legacy default) | "admissions" (count model admissions)
+# max_bot_admissions_per_hour = 0      # admissions mode only; 0 disables rolling hourly admission fuse
 # assistant_mode = true                # default true: native streaming (chat.startStream) +
 #                                       # assistant.threads.setStatus status line instead of
 #                                       # post+edit + emoji reactions. Requires the Slack app to be
@@ -305,8 +310,8 @@ error_hold_ms = 2500
 # --- Pre-seed: download & extract S3 zip archives before pre_boot ---
 # Seeds the agent environment (configs, tools, memory) before any hook runs.
 # Archives are extracted in order — later layers overwrite earlier ones (like container layers).
-# Max 5 sources. Only s3:// URIs with .zip format are supported.
-# Requires the `pre-seed` feature flag (opt-in).
+# Max 5 sources. Only s3:// URIs are supported; .zip, .tar.gz, and .tgz archives are auto-detected.
+# Enabled by default; no feature flag is required.
 #
 # [hooks.pre_seed]
 # sources = [
@@ -320,6 +325,16 @@ error_hold_ms = 2500
 # on_failure = "abort"                        # "abort" or "warn" (default: "abort")
 # region = "us-west-2"                        # optional: override AWS region
 # endpoint_url = "http://localhost:4566"      # optional: LocalStack / VPC endpoint
+
+# --- Admission-suppressed recovery hook (optional event hook) ---
+# Used only with bot_turn_accounting = "admissions". When the admission guard
+# suppresses a bot-caused batch, OpenAB synchronously writes a JSON copy of the
+# batch to this hook's stdin before dropping it. Keep the hook fast; OpenAB does
+# not retry or spool the payload itself.
+#
+# [hooks.admission_suppressed]
+# script = "/etc/openab/admission-recovery.sh"
+# timeout_seconds = 10
 
 # --- Ambient Mode ---
 # Passive channel observation: bot listens without @mention and decides when to reply.

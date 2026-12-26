@@ -30,14 +30,27 @@ boundary, set `[pool] default_config_options = { mode = "agent-full-access" }`
 ## Helm Install
 
 ```bash
+cat > config.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+allowed_channels = ["YOUR_CHANNEL_ID"]
+
+[agent]
+command = "codex-acp"
+working_dir = "/home/node"
+EOF
+
 helm install openab openab/openab \
   --set agents.kiro.enabled=false \
+  --set-file agents.codex.configToml=./config.toml \
   --set agents.codex.discord.enabled=true \
-  --set agents.codex.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.codex.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
+  --set-literal agents.codex.discord.botToken="$DISCORD_BOT_TOKEN" \
+  --set agents.codex.command=codex-acp \
   --set agents.codex.workingDir=/home/node \
   --set image.tag=beta
 ```
+
+`agents.codex.command` is metadata used by the chart notes; runtime behavior is authoritative in `config.toml`.
 
 > Set `agents.kiro.enabled=false` to disable the default Kiro agent.
 

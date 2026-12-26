@@ -81,7 +81,9 @@ Discord adapter. Requires a Discord bot token.
 | `trusted_bot_ids` | string[] | `[]` | When non-empty, only these bot IDs pass the bot gate. Empty = any bot (mode permitting). **Admission override:** a trusted bot that @mentions this bot bypasses `allow_bot_messages` mode entirely (treated as human @mention, can pull bot into threads). |
 | `allow_user_messages` | string | `"multibot-mentions"` | `"multibot-mentions"` — like `"involved"`, but require @mention once another bot has posted in the thread (recommended for multi-bot deployments). `"involved"` — reply in threads bot has participated in without @mention; channel messages require @mention; DMs always process. `"mentions"` — always require @mention. |
 | `allow_dm` | bool | `false` | `true` = respond to Discord DMs; `false` = ignore DMs. `allowed_users` still applies in DMs. Each DM user consumes one session slot. |
-| `max_bot_turns` | u32 | `100` | Max consecutive bot turns per thread before throttling (soft limit). Human message resets the counter. A compiled-in hard cap of 1000 consecutive bot messages is always enforced. |
+| `max_bot_turns` | u32 | `100` | Max consecutive bot turns per thread before throttling (soft limit). Human message resets the counter. In `admissions` accounting this counts consecutive bot-caused model admissions without fresh progress. A compiled-in hard cap of 1000 is always enforced. |
+| `bot_turn_accounting` | string | `"messages"` | `"messages"` preserves legacy ingest-time counting of every bot-authored transport message. `"admissions"` counts each bot-caused batch once immediately before model entry, so own output, passive chatter, and merged/chunked transport messages do not consume the budget. |
+| `max_bot_admissions_per_hour` | u32 | `0` | Admissions mode only: additional rolling per-thread cap on bot-caused model admissions. `0` disables the hourly fuse. |
 | `message_processing_mode` | string | `"per-message"` | Message dispatch mode: `"per-message"` (each message = own turn), `"per-thread"` (all messages in thread share one buffer), or `"per-lane"` (each sender gets own buffer). See [Message Dispatch Modes](message-dispatch-modes.md). |
 | `max_buffered_messages` | u32 | `10` | Per-thread/lane mpsc channel capacity. Only applies to `per-thread` / `per-lane` modes. |
 | `max_batch_tokens` | u32 | `24000` | Soft token cap per ACP turn. Only applies to `per-thread` / `per-lane` modes. |
@@ -104,6 +106,8 @@ Slack adapter using Socket Mode. Requires both a Bot User OAuth Token and an App
 | `trusted_bot_ids` | string[] | `[]` | Slack Bot User IDs (`U...`) or Bot IDs (`B...`). `U...` matching resolves event Bot IDs via Slack `bots.info`, so the bot token needs `users:read`. |
 | `allow_user_messages` | string | `"multibot-mentions"` | Same as Discord. |
 | `max_bot_turns` | u32 | `100` | Same as Discord. |
+| `bot_turn_accounting` | string | `"messages"` | Same as Discord. |
+| `max_bot_admissions_per_hour` | u32 | `0` | Same as Discord. |
 | `message_processing_mode` | string | `"per-message"` | Same as Discord. See [Message Dispatch Modes](message-dispatch-modes.md). |
 | `max_buffered_messages` | u32 | `10` | Same as Discord. |
 | `max_batch_tokens` | u32 | `24000` | Same as Discord. |
@@ -429,6 +433,29 @@ aws s3 sync "$HOME/" "s3://$STATE_BUCKET/$TASK_FAMILY/" \
 timeout_seconds = 30
 on_failure = "warn"
 ```
+
+### `[hooks.admission_suppressed]`
+
+Event hook invoked when opt-in bot-turn admissions accounting suppresses a
+bot-caused batch immediately before model entry. OpenAB writes a JSON copy of
+the suppressed batch to the hook's stdin, giving a deployment-specific recovery
+system one chance to persist it before the batch is dropped.
+
+This hook uses the same script-source fields as `pre_boot` / `pre_shutdown`,
+but it is synchronous in the dispatcher path. Keep it fast and use a short
+`timeout_seconds`. OpenAB does not retry or spool the payload itself; if no
+hook is configured, or the hook fails, the suppressed batch is dropped after
+logging. `on_failure` has no additional recovery semantics for this event hook.
+
+```toml
+[hooks.admission_suppressed]
+script = "/etc/openab/admission-recovery.sh"
+timeout_seconds = 10
+```
+
+The payload schema is `openab.admission_suppressed.v1`. See
+[hooks.md](hooks.md#event-hook-admission_suppressed) for the full payload,
+privacy constraints, and a minimal durable-capture example.
 
 ---
 
@@ -783,62 +810,60 @@ disable_on_success_working_dir = "/workspace/my-project"
 
 ## Customizing via Helm
 
-When deploying with the Helm chart (`charts/openab`), the `config.toml` is generated from `values.yaml`. Each agent is defined under the `agents` map:
+When deploying with the Helm chart (`charts/openab`), chart v0.10+ no longer
+serializes `agents.<name>.discord.*`, `agents.<name>.slack.*`, `pool.*`, or
+similar camelCase values into `config.toml`. Runtime configuration is either:
+
+- `agents.<name>.configToml` — a verbatim TOML string mounted as `config.toml`; or
+- `agents.<name>.configUrl` — a remote config URL passed to `openab run -c`.
+
+Use snake_case TOML keys exactly as documented in this reference:
 
 ```yaml
 agents:
   kiro:
-    command: kiro-cli
-    args: ["acp", "--trust-all-tools"]
-    discord:
-      enabled: true
-      allowedChannels: ["1234567890"]
-      allowBotMessages: "mentions"
-      trustedBotIds: ["9876543210"]
-    pool:
-      maxSessions: 10
-      sessionTtlHours: 24
-    reactions:
-      enabled: true
-    stt:
-      enabled: true
-      apiKey: "your-groq-key"
+    secretEnv:
+      - name: DISCORD_BOT_TOKEN
+        secretName: openab-secrets
+        secretKey: discord-bot-token
+    configToml: |
+      [discord]
+      bot_token = "${DISCORD_BOT_TOKEN}"
+      allowed_channels = ["1234567890"]
+      allow_bot_messages = "mentions"
+      trusted_bot_ids = ["9876543210"]
+      bot_turn_accounting = "admissions"
+      max_bot_turns = 32
+      max_bot_admissions_per_hour = 80
+
+      [agent]
+      command = "kiro-cli"
+      args = ["acp", "--trust-all-tools"]
+      # Never inherit DISCORD_BOT_TOKEN here; OpenAB expands it before
+      # spawning the agent, and platform tokens must not enter the agent process.
+
+      [pool]
+      max_sessions = 10
+      session_ttl_hours = 24
+
+      [reactions]
+      enabled = true
 ```
 
-Key mapping (`values.yaml` → `config.toml`):
+The remaining `agents.<name>.discord` / `slack` Helm values are only chart
+plumbing for token injection (for example `botToken`, `appToken`,
+`existingSecret`, and adapter `enabled` flags used to decide which environment
+variables to wire). They do not configure adapter behavior. Prefer `secretEnv`
+for externally managed secrets, as shown above.
 
-| Helm value | Config key |
-|---|---|
-| `agents.<name>.discord.allowedChannels` | `[discord] allowed_channels` |
-| `agents.<name>.discord.allowBotMessages` | `[discord] allow_bot_messages` |
-| `agents.<name>.discord.trustedBotIds` | `[discord] trusted_bot_ids` |
-| `agents.<name>.discord.allowUserMessages` | `[discord] allow_user_messages` |
-| `agents.<name>.discord.messageProcessingMode` | `[discord] message_processing_mode` |
-| `agents.<name>.discord.maxBufferedMessages` | `[discord] max_buffered_messages` |
-| `agents.<name>.discord.maxBatchTokens` | `[discord] max_batch_tokens` |
-| `agents.<name>.slack.*` | `[slack] *` (same pattern) |
-| `agents.<name>.pool.maxSessions` | `[pool] max_sessions` |
-| `agents.<name>.pool.sessionTtlHours` | `[pool] session_ttl_hours` |
-| `agents.<name>.workspace.aliases.<alias>` | `[workspace.aliases] <alias>` |
-| `agents.<name>.reactions.enabled` | `[reactions] enabled` |
-| `agents.<name>.reactions.toolDisplay` | `[reactions] tool_display` |
-| `agents.<name>.stt.apiKey` | `[stt] api_key` |
-| `agents.<name>.cronjobs[].enabled` | `[[cron.jobs]] enabled` |
-| `agents.<name>.cronjobs[].schedule` | `[[cron.jobs]] schedule` |
-| `agents.<name>.cronjobs[].channel` | `[[cron.jobs]] channel` |
-| `agents.<name>.cronjobs[].message` | `[[cron.jobs]] message` |
-| `agents.<name>.cronjobs[].platform` | `[[cron.jobs]] platform` |
-| `agents.<name>.cronjobs[].senderName` | `[[cron.jobs]] sender_name` |
-| `agents.<name>.cronjobs[].timezone` | `[[cron.jobs]] timezone` |
-| `agents.<name>.cronjobs[].threadId` | `[[cron.jobs]] thread_id` |
+The chart fails fast if bot-turn keys are placed under
+`agents.<name>.discord` or `agents.<name>.slack` in either camelCase or
+snake_case, because those values would otherwise look configured while being
+dead. Put `bot_turn_accounting`, `max_bot_turns`, and
+`max_bot_admissions_per_hour` inside `configToml`.
 
-> ⚠️ Use `--set-string` (not `--set`) for Discord/Slack IDs to avoid float64 precision loss:
-> ```bash
-> helm upgrade --install mybot charts/openab \
->   --set-string agents.kiro.discord.allowedChannels[0]="1234567890"
-> ```
-
-See `charts/openab/values.yaml` for the full list of Helm values including `persistence`, `image`, `resources`, and multi-agent examples.
+See `charts/openab/values.yaml` for infrastructure values including
+`persistence`, `image`, `resources`, `secretEnv`, and multi-agent examples.
 
 ---
 

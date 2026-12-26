@@ -62,16 +62,28 @@ Credentials are stored under `~/.local/share/devin/` and persist across pod rest
 ## Helm Install
 
 ```bash
+cat > config.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+allowed_channels = ["YOUR_CHANNEL_ID"]
+
+[agent]
+command = "devin"
+args = ["acp"]
+working_dir = "/home/agent"
+EOF
+
 helm install openab openab/openab \
   --set agents.kiro.enabled=false \
-  --set agents.devin.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.devin.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
+  --set-file agents.devin.configToml=./config.toml \
+  --set-literal agents.devin.discord.botToken="$DISCORD_BOT_TOKEN" \
   --set agents.devin.command=devin \
-  --set 'agents.devin.args={acp}' \
   --set agents.devin.persistence.enabled=true \
   --set agents.devin.workingDir=/home/agent \
   --set image.tag=beta
 ```
+
+`agents.devin.command` is chart-notes metadata only; runtime behavior is authoritative in `config.toml`.
 
 ### Image Tag
 

@@ -22,6 +22,14 @@ use crate::reactions::StatusReactionController;
 pub struct OutputDirectives {
     /// Message ID to reply to (Discord: message_reference)
     pub reply_to: Option<String>,
+    /// Suppress all user-visible delivery for this turn.
+    ///
+    /// This is an explicit opt-in control-plane escape hatch used by local
+    /// wrappers that need to acknowledge an ACP prompt without posting a
+    /// user-visible message (for example when admission control queues work
+    /// for later). Normal agents are unaffected unless they deliberately emit
+    /// `[[silent:true]]` as the first output directive.
+    pub silent: bool,
 }
 
 /// Chunk limit for delivering a reply on `platform`. ACP is a WebSocket transport with
@@ -83,6 +91,10 @@ pub fn parse_output_directives(content: &str) -> (OutputDirectives, String) {
                             {
                                 directives.reply_to = Some(v.to_string());
                             }
+                        }
+                        "silent" => {
+                            let v = value.trim();
+                            directives.silent = matches!(v, "true" | "1" | "yes");
                         }
                         _ => {
                             tracing::debug!(key = key.trim(), "unknown output directive ignored");
@@ -888,6 +900,7 @@ impl AdapterRouter {
                     // so late responses cannot leak into the next prompt.
                     let mut response_error: Option<String> = None;
                     let mut turn_result = TurnResult::default();
+                    let mut force_silent_turn = false;
                     let prompt_start = tokio::time::Instant::now();
                     loop {
                         let notification = tokio::select! {
@@ -967,7 +980,18 @@ impl AdapterRouter {
                             match event {
                                 AcpEvent::Text(t) => {
                                     text_buf.push_str(&t);
-                                    if native {
+                                    // A control-plane silent turn must never become visible halfway
+                                    // through streaming. Wrappers emit the directive in the first
+                                    // complete chunk; once it is present, suppress live streaming for
+                                    // the rest of the turn and delete any placeholder at finalize.
+                                    if t.trim_start().starts_with("[[silent:true]]") {
+                                        force_silent_turn = true;
+                                    }
+                                    let silent_stream =
+                                        force_silent_turn || parse_output_directives(&text_buf).0.silent;
+                                    if silent_stream {
+                                        // Intentionally no live stream update.
+                                    } else if native {
                                         // Lazy stream_begin: open the stream on first text.
                                         if native_msg.is_none() && !stream_begin_failed {
                                             match adapter.stream_begin(&thread_channel, recipient.clone()).await {
@@ -1233,7 +1257,25 @@ impl AdapterRouter {
                     if assistant_status {
                         let _ = adapter.set_status(&thread_channel, "").await;
                     }
-                    if native {
+                    let silent_turn = force_silent_turn || directives.silent;
+                    if silent_turn {
+                        // Explicit control-plane silent turn: do not deliver the body.
+                        // Remove the cosmetic/native placeholder when one was opened so the
+                        // acknowledgement does not leave a visible "typing" shell behind.
+                        if native {
+                            if let Some(msg) = &native_msg {
+                                if let Err(e) = adapter.delete_message(msg).await {
+                                    tracing::warn!(error = ?e, platform = %thread_channel.platform, message_id = %msg.message_id, "silent turn native placeholder delete failed");
+                                }
+                            }
+                        } else if let Some(msg) = &placeholder_msg {
+                            if msg.message_id != "draft" {
+                                if let Err(e) = adapter.delete_message(msg).await {
+                                    tracing::warn!(error = ?e, platform = %thread_channel.platform, message_id = %msg.message_id, "silent turn placeholder delete failed");
+                                }
+                            }
+                        }
+                    } else if native {
                         if let Some(msg) = &native_msg {
                             if !native_pending.is_empty() {
                                 if let Err(e) =
@@ -2554,6 +2596,23 @@ mod directive_tests {
     use super::parse_output_directives;
     use super::{classify_empty_turn, SILENT_FAILURE_MSG};
     use crate::acp::TurnResult;
+
+    #[test]
+    fn parse_silent_directive() {
+        let input = "[[silent:true]]\n（queued）";
+        let (directives, content) = parse_output_directives(input);
+        assert!(directives.silent);
+        assert_eq!(content, "（queued）");
+    }
+
+    #[test]
+    fn silent_directive_defaults_off_and_false_is_off() {
+        let (directives, _) = parse_output_directives("plain content");
+        assert!(!directives.silent);
+        let (directives, content) = parse_output_directives("[[silent:false]]\nvisible");
+        assert!(!directives.silent);
+        assert_eq!(content, "visible");
+    }
 
     #[test]
     fn parse_reply_to_directive() {

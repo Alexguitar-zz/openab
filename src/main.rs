@@ -423,6 +423,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(ref hook) = cfg.hooks.pre_shutdown {
         hooks::validate_hook("pre_shutdown", hook)?;
     }
+    if let Some(ref hook) = cfg.hooks.admission_suppressed {
+        hooks::validate_hook("admission_suppressed", hook)?;
+    }
 
     // Resolve secrets (after pre_boot hooks so exec:// scripts are available)
     if !cfg.secrets.refs.is_empty() {
@@ -446,6 +449,7 @@ async fn main() -> anyhow::Result<()> {
     let unified_platform_enabled = has_unified_platform(&cfg);
 
     let shutdown_hook = cfg.hooks.pre_shutdown.clone();
+    let admission_suppressed_hook = cfg.hooks.admission_suppressed.clone();
 
     // Shared MCP-over-ACP tunnel registry (D6-a'): the gateway populates it per session; the
     // core's `acp_mcp` module reads it through the `RootAcpTunnel` implementation below.
@@ -937,6 +941,8 @@ async fn main() -> anyhow::Result<()> {
         let router = router.clone();
         let stt = cfg.stt.clone();
         let max_bot_turns = slack_cfg.max_bot_turns;
+        let bot_turn_accounting = slack_cfg.bot_turn_accounting;
+        let max_bot_admissions_per_hour = slack_cfg.max_bot_admissions_per_hour;
         let slack_shutdown_rx = shutdown_rx.clone();
         let adapter = shared_slack_adapter
             .clone()
@@ -945,13 +951,30 @@ async fn main() -> anyhow::Result<()> {
             &slack_cfg.message_processing_mode,
             slack_cfg.max_buffered_messages,
         );
-        let slack_dispatcher = Arc::new(dispatch::Dispatcher::with_idle_timeout(
+        let slack_admission_guard = Arc::new(tokio::sync::Mutex::new(
+            bot_turns::BotAdmissionGuard::new(max_bot_turns, max_bot_admissions_per_hour),
+        ));
+        let slack_dispatcher_builder = dispatch::Dispatcher::with_idle_timeout(
             router.clone(),
             slack_cap,
             slack_cfg.max_batch_tokens,
             slack_grouping,
             slack_idle,
-        ));
+        );
+        let slack_dispatcher_builder = if matches!(
+            bot_turn_accounting,
+            config::BotTurnAccounting::Admissions
+        ) {
+            slack_dispatcher_builder.with_bot_admission_guard(slack_admission_guard.clone())
+        } else {
+            slack_dispatcher_builder
+        };
+        let slack_dispatcher_builder = if let Some(ref hook) = admission_suppressed_hook {
+            slack_dispatcher_builder.with_admission_suppressed_hook(hook.clone())
+        } else {
+            slack_dispatcher_builder
+        };
+        let slack_dispatcher = Arc::new(slack_dispatcher_builder);
         dispatchers.lock().unwrap().push(slack_dispatcher.clone());
         let slack_allowed_users: std::collections::HashSet<String> =
             slack_cfg.allowed_users.into_iter().collect();
@@ -971,6 +994,8 @@ async fn main() -> anyhow::Result<()> {
                 slack_cfg.trusted_bot_ids.into_iter().collect(),
                 slack_cfg.allow_user_messages,
                 max_bot_turns,
+                bot_turn_accounting,
+                slack_admission_guard,
                 stt,
                 slack_shutdown_rx,
                 slack_dispatcher,
@@ -1397,13 +1422,34 @@ async fn main() -> anyhow::Result<()> {
             &discord_cfg.message_processing_mode,
             discord_cfg.max_buffered_messages,
         );
-        let discord_dispatcher = Arc::new(dispatch::Dispatcher::with_idle_timeout(
+        let bot_turn_accounting = discord_cfg.bot_turn_accounting;
+        let discord_admission_guard = Arc::new(tokio::sync::Mutex::new(
+            bot_turns::BotAdmissionGuard::new(
+                discord_cfg.max_bot_turns,
+                discord_cfg.max_bot_admissions_per_hour,
+            ),
+        ));
+        let discord_dispatcher_builder = dispatch::Dispatcher::with_idle_timeout(
             router.clone(),
             discord_cap,
             discord_cfg.max_batch_tokens,
             discord_grouping,
             discord_idle,
-        ));
+        );
+        let discord_dispatcher_builder = if matches!(
+            bot_turn_accounting,
+            config::BotTurnAccounting::Admissions
+        ) {
+            discord_dispatcher_builder.with_bot_admission_guard(discord_admission_guard.clone())
+        } else {
+            discord_dispatcher_builder
+        };
+        let discord_dispatcher_builder = if let Some(ref hook) = admission_suppressed_hook {
+            discord_dispatcher_builder.with_admission_suppressed_hook(hook.clone())
+        } else {
+            discord_dispatcher_builder
+        };
+        let discord_dispatcher = Arc::new(discord_dispatcher_builder);
         dispatchers.lock().unwrap().push(discord_dispatcher.clone());
 
         // Initialize reminder store
@@ -1452,6 +1498,8 @@ async fn main() -> anyhow::Result<()> {
             bot_turns: tokio::sync::Mutex::new(bot_turns::BotTurnTracker::new(
                 discord_cfg.max_bot_turns,
             )),
+            bot_turn_accounting,
+            bot_admission_guard: discord_admission_guard,
             allow_dm: discord_cfg.allow_dm,
             dispatcher: discord_dispatcher,
             ambient: ambient_dispatcher,

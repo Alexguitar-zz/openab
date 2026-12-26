@@ -20,9 +20,20 @@ A persisted `acp.agentEngine` setting (from `kiro-cli settings`) takes precedenc
 helm repo add openab https://openabdev.github.io/openab
 helm repo update
 
+cat > config.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+allowed_channels = ["YOUR_CHANNEL_ID"]
+
+[agent]
+command = "kiro-cli"
+args = ["acp", "--trust-all-tools"]
+working_dir = "/home/agent"
+EOF
+
 helm install openab openab/openab \
-  --set agents.kiro.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.kiro.discord.allowedChannels[0]=YOUR_CHANNEL_ID' \
+  --set-file agents.kiro.configToml=./config.toml \
+  --set-literal agents.kiro.discord.botToken="$DISCORD_BOT_TOKEN" \
   --set image.tag=beta
 ```
 

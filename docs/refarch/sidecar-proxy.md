@@ -60,14 +60,30 @@ openab-auth-proxy login-device
 kubectl create secret generic auth-proxy-tokens \
   --from-file=tokens.json=$HOME/.openab-auth-proxy/xai/tokens.json
 
-# 3. Deploy with sidecar
+# 3. Write the runtime config (chart v0.10+ requires configToml/configUrl)
+cat > config.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+
+[agent]
+command = "opencode"
+args = ["acp"]
+working_dir = "/home/agent"
+EOF
+
+# 4. Deploy with sidecar
 helm install openab openab/openab \
+  --set agents.kiro.enabled=false \
+  --set-file agents.mybot.configToml=./config.toml \
+  --set-literal agents.mybot.discord.botToken="$DISCORD_BOT_TOKEN" \
   --set agents.mybot.command=opencode \
-  --set-json 'agents.mybot.args=["acp"]' \
+  --set agents.mybot.image=ghcr.io/openabdev/openab:beta-opencode \
   --set-json 'agents.mybot.extraContainers=[{"name":"auth-proxy","image":"ghcr.io/openabdev/openab-auth-proxy:latest","args":["serve","--bind","0.0.0.0"],"ports":[{"containerPort":9090}],"volumeMounts":[{"name":"data","mountPath":"/home/agent"}]}]' \
   --set-json 'agents.mybot.extraInitContainers=[{"name":"copy-tokens","image":"busybox","command":["sh","-c","mkdir -p /dest/.openab-auth-proxy/xai && cp /src/tokens.json /dest/.openab-auth-proxy/xai/tokens.json"],"volumeMounts":[{"name":"tokens-src","mountPath":"/src","readOnly":true},{"name":"data","mountPath":"/dest"}]}]' \
   --set-json 'agents.mybot.extraVolumes=[{"name":"tokens-src","secret":{"secretName":"auth-proxy-tokens"}}]'
 ```
+
+`agents.mybot.command` is chart-notes metadata only; runtime command and args are in `config.toml`. Because `mybot` is a custom agent key rather than a published image variant, the example explicitly uses the `beta-opencode` image.
 
 ## Environment variables
 

@@ -1,7 +1,7 @@
 use crate::acp::ContentBlock;
 use crate::adapter::{ChannelRef, ChatAdapter, MessageRef, SenderContext};
-use crate::bot_turns::{BotTurnTracker, TurnAction, TurnSeverity};
-use crate::config::{AllowBots, AllowUsers, SttConfig};
+use crate::bot_turns::{BotAdmissionGuard, BotTurnTracker, TurnAction, TurnSeverity};
+use crate::config::{AllowBots, AllowUsers, BotTurnAccounting, SttConfig};
 use crate::media;
 use crate::trust::l3_gate_applies;
 use anyhow::{anyhow, Result};
@@ -416,6 +416,14 @@ fn slack_thread_key(channel_id: &str, thread_ts: &str) -> String {
     format!("{channel_id}:{thread_ts}")
 }
 
+/// Platform-prefixed conversation key used by the bot-admission guard.
+/// Top-level Slack messages are routed as new threads whose root is their own
+/// `ts` (see `handle_message`), so passive human reset events must use the same
+/// key shape as `ChannelRef::pool_key()` instead of a bare channel key.
+fn slack_admission_reset_key(channel_id: &str, thread_ts: Option<&str>, event_ts: &str) -> String {
+    format!("slack:{}:{}", channel_id, thread_ts.unwrap_or(event_ts))
+}
+
 /// Shared eviction policy for positive-only caches.
 /// First drops expired entries; if still over, drops the oldest half.
 fn enforce_cache_bounds(
@@ -825,6 +833,8 @@ pub async fn run_slack_adapter(
     trusted_bot_ids: HashSet<String>,
     allow_user_messages: AllowUsers,
     max_bot_turns: u32,
+    bot_turn_accounting: BotTurnAccounting,
+    bot_admission_guard: Arc<tokio::sync::Mutex<BotAdmissionGuard>>,
     stt_config: SttConfig,
     mut shutdown_rx: watch::Receiver<bool>,
     dispatcher: Arc<crate::dispatch::Dispatcher>,
@@ -1043,60 +1053,75 @@ pub async fn run_slack_adapter(
                                                     }
                                                 }
 
-                                                // --- Bot turn tracking ---
-                                                // Runs before self-check so ALL bot messages (including own)
-                                                // count toward the per-thread limit. Matches Discord #483.
-                                                // Keyed on `<channel_id>:<thread_ts>` when in a thread, else `<channel_id>:<ts>`.
-                                                // Non-thread messages get a unique key per message, so the
-                                                // counter never accumulates — intentional, because bot-to-bot
-                                                // loops only happen inside threads.
-                                                let turn_key = if let Some(thread_ts) = event["thread_ts"].as_str() {
-                                                    slack_thread_key(channel_id, thread_ts)
-                                                } else {
-                                                    format!("{}:{}", channel_id, event["ts"].as_str().unwrap_or(""))
-                                                };
-                                                // Classify under the lock (order-sensitive, kept in the read
-                                                // loop), but run any warning send AFTER releasing it; holding
-                                                // the tracker mutex across `chat.postMessage` would stall turn
-                                                // tracking for every thread, not just this one.
-                                                let turn_action = {
-                                                    let mut tracker = bot_turns.lock().await;
-                                                    if is_bot {
-                                                        tracker.classify_bot_message(&turn_key)
+                                                if matches!(bot_turn_accounting, BotTurnAccounting::Messages) {
+                                                    // --- Legacy bot turn tracking ---
+                                                    // Runs before self-check so ALL bot messages (including own)
+                                                    // count toward the per-thread limit. Matches Discord #483.
+                                                    // Keyed on `<channel_id>:<thread_ts>` when in a thread, else `<channel_id>:<ts>`.
+                                                    // Non-thread messages get a unique key per message, so the
+                                                    // counter never accumulates — intentional, because bot-to-bot
+                                                    // loops only happen inside threads.
+                                                    let turn_key = if let Some(thread_ts) = event["thread_ts"].as_str() {
+                                                        slack_thread_key(channel_id, thread_ts)
                                                     } else {
-                                                        if is_plain_user_message(subtype, msg_text) {
-                                                            tracker.on_human_message(&turn_key);
+                                                        format!("{}:{}", channel_id, event["ts"].as_str().unwrap_or(""))
+                                                    };
+                                                    // Classify under the lock (order-sensitive, kept in the read
+                                                    // loop), but run any warning send AFTER releasing it; holding
+                                                    // the tracker mutex across `chat.postMessage` would stall turn
+                                                    // tracking for every thread, not just this one.
+                                                    let turn_action = {
+                                                        let mut tracker = bot_turns.lock().await;
+                                                        if is_bot {
+                                                            tracker.classify_bot_message(&turn_key)
+                                                        } else {
+                                                            if is_plain_user_message(subtype, msg_text) {
+                                                                tracker.on_human_message(&turn_key);
+                                                            }
+                                                            TurnAction::Continue
                                                         }
-                                                        TurnAction::Continue
+                                                    };
+                                                    match turn_action {
+                                                        TurnAction::Continue => {}
+                                                        TurnAction::SilentStop => continue,
+                                                        TurnAction::WarnAndStop { severity, turns, user_message } => {
+                                                            match severity {
+                                                                TurnSeverity::Hard => warn!(channel_id, turns, "hard bot turn limit reached"),
+                                                                TurnSeverity::Soft => info!(channel_id, turns, max = max_bot_turns, "soft bot turn limit reached"),
+                                                            }
+                                                            let channel_allowed = allow_all_channels
+                                                                || allowed_channels.contains(channel_id);
+                                                            if !is_own_bot_msg && channel_allowed {
+                                                                let warn_channel = ChannelRef {
+                                                                    platform: "slack".into(),
+                                                                    channel_id: channel_id.to_string(),
+                                                                    thread_id: event["thread_ts"].as_str().map(|s| s.to_string()),
+                                                                    parent_id: None,
+                                                                    origin_event_id: None,
+                                                                };
+                                                                let adapter = adapter.clone();
+                                                                tokio::spawn(async move {
+                                                                    if let Err(e) = adapter.send_message(&warn_channel, &user_message).await {
+                                                                        warn!(error = %e, "failed to send bot turn limit warning");
+                                                                    }
+                                                                });
+                                                            }
+                                                            continue;
+                                                        }
                                                     }
-                                                };
-                                                match turn_action {
-                                                    TurnAction::Continue => {}
-                                                    TurnAction::SilentStop => continue,
-                                                    TurnAction::WarnAndStop { severity, turns, user_message } => {
-                                                        match severity {
-                                                            TurnSeverity::Hard => warn!(channel_id, turns, "hard bot turn limit reached"),
-                                                            TurnSeverity::Soft => info!(channel_id, turns, max = max_bot_turns, "soft bot turn limit reached"),
-                                                        }
-                                                        let channel_allowed = allow_all_channels
-                                                            || allowed_channels.contains(channel_id);
-                                                        if !is_own_bot_msg && channel_allowed {
-                                                            let warn_channel = ChannelRef {
-                                                                platform: "slack".into(),
-                                                                channel_id: channel_id.to_string(),
-                                                                thread_id: event["thread_ts"].as_str().map(|s| s.to_string()),
-                                                                parent_id: None,
-                                                                origin_event_id: None,
-                                                            };
-                                                            let adapter = adapter.clone();
-                                                            tokio::spawn(async move {
-                                                                if let Err(e) = adapter.send_message(&warn_channel, &user_message).await {
-                                                                    warn!(error = %e, "failed to send bot turn limit warning");
-                                                                }
-                                                            });
-                                                        }
-                                                        continue;
-                                                    }
+                                                } else if !is_bot && is_plain_user_message(subtype, msg_text) {
+                                                    // Admission mode: passive human intervention opens a fresh
+                                                    // causal segment even when it is not itself sent to the model.
+                                                    // Slack pool keys include parent channel + thread_ts.
+                                                    let reset_key = slack_admission_reset_key(
+                                                        channel_id,
+                                                        event["thread_ts"].as_str(),
+                                                        event["ts"].as_str().unwrap_or(""),
+                                                    );
+                                                    bot_admission_guard
+                                                        .lock()
+                                                        .await
+                                                        .on_human_message(&reset_key);
                                                 }
 
                                                 // Ignore own bot messages (after counting toward turns)
@@ -2610,6 +2635,18 @@ mod tests {
         let ttl = std::time::Duration::from_secs(300);
         let adapter = SlackAdapter::new("xoxb-test".into(), ttl, AllowBots::Mentions, true, crate::multibot_cache::MultibotCache::load("/dev/null".into()), true);
         assert!(adapter.renders_native_tables("slack"));
+    }
+
+    #[test]
+    fn admission_reset_key_matches_top_level_thread_identity() {
+        assert_eq!(
+            slack_admission_reset_key("C1", Some("1700000000.000001"), "1700000000.000002"),
+            "slack:C1:1700000000.000001"
+        );
+        assert_eq!(
+            slack_admission_reset_key("C1", None, "1700000000.000002"),
+            "slack:C1:1700000000.000002"
+        );
     }
 
     #[tokio::test]

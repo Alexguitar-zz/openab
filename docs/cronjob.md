@@ -151,28 +151,42 @@ sender_name = "JokeBot"
 
 ## Helm Deployment
 
-When using the Helm chart, define cronjobs under each agent in `values.yaml`:
+Chart v0.10+ does not render `agents.<name>.cronjobs` from Helm values. Put the
+same `[[cron.jobs]]` TOML in `agents.<name>.configToml` (or your remote
+`configUrl` document):
 
 ```yaml
 agents:
   kiro:
-    cronjobs:
-      - schedule: "0 9 * * 1-5"
-        channel: "123456789012345678"
-        message: "summarize yesterday's merged PRs"
-        platform: "discord"
-        senderName: "DailyOps"
-        timezone: "America/New_York"
-      - schedule: "0 0 * * 0"
-        channel: "123456789012345678"
-        message: "generate weekly status report"
+    configToml: |
+      [[cron.jobs]]
+      schedule = "0 9 * * 1-5"
+      channel = "123456789012345678"
+      message = "summarize yesterday's merged PRs"
+      platform = "discord"
+      sender_name = "DailyOps"
+      timezone = "America/New_York"
+
+      [[cron.jobs]]
+      schedule = "0 0 * * 0"
+      channel = "123456789012345678"
+      message = "generate weekly status report"
+
+      [agent]
+      command = "kiro-cli"
 ```
 
-> ⚠️ Use `--set-string` for channel IDs to avoid float64 precision loss:
-> ```bash
-> helm upgrade mybot charts/openab \
->   --set-string agents.kiro.cronjobs[0].channel="123456789012345678"
-> ```
+For real deployments, prefer keeping the complete TOML as a file and loading it
+verbatim:
+
+```bash
+helm upgrade mybot openab/openab \
+  --set-file agents.kiro.configToml=./config.toml
+```
+
+Because the channel ID is inside TOML text, Helm does not coerce it to a number;
+the legacy `--set-string` workaround was only needed by the removed Helm-rendered
+config path.
 
 ## Usercron — Hot-Reload with `cronjob.toml`
 

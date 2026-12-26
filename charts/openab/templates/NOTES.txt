@@ -2,7 +2,8 @@ openab {{ .Chart.AppVersion }} has been installed!
 
 💡 Agent images without an explicit tag (no ":") auto-append {{ .Chart.AppVersion }}.
 
-⚠️  Channel/user IDs must be set with --set-string (not --set) to avoid float64 precision loss.
+⚠️  Runtime adapter behavior is not rendered from Helm values. Supply agents.<name>.configToml or configUrl.
+    Channel/user IDs inside configToml are TOML strings and are not subject to Helm numeric coercion.
 
 Agents deployed:
 {{- range $name, $cfg := .Values.agents }}

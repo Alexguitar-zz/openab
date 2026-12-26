@@ -1,8 +1,10 @@
 use crate::acp::protocol::{ConfigOption, UsageReport};
 use crate::acp::ContentBlock;
 use crate::adapter::{AdapterRouter, ChannelRef, ChatAdapter, MessageRef, SenderContext};
-use crate::bot_turns::{BotTurnTracker, TurnAction, TurnSeverity, BOT_TURN_LIMIT_WARNING_PREFIX};
-use crate::config::{AllowBots, AllowUsers, SttConfig};
+use crate::bot_turns::{
+    BotAdmissionGuard, BotTurnTracker, TurnAction, TurnSeverity, BOT_TURN_LIMIT_WARNING_PREFIX,
+};
+use crate::config::{AllowBots, AllowUsers, BotTurnAccounting, SttConfig};
 use crate::dispatch::DispatchTarget;
 use crate::format;
 use crate::media;
@@ -254,7 +256,13 @@ pub struct Handler {
     /// Configurable soft limit on bot turns per thread (reset by human message).
     pub max_bot_turns: u32,
     /// Per-thread bot turn tracker. Both counters reset on human msg.
+    /// Used only in legacy `Messages` accounting mode.
     pub bot_turns: tokio::sync::Mutex<BotTurnTracker>,
+    /// Selects legacy ingest-message accounting or dispatcher admission accounting.
+    pub bot_turn_accounting: BotTurnAccounting,
+    /// Shared admission-mode guard. Ingest uses it only for human-message resets;
+    /// actual bot batch admission is charged by the dispatcher before model entry.
+    pub bot_admission_guard: Arc<tokio::sync::Mutex<BotAdmissionGuard>>,
     /// Allow the bot to respond to Discord DMs.
     pub allow_dm: bool,
     /// Per-thread dispatcher (Message mode uses cap=1 for FIFO; Thread/Lane use configured cap).
@@ -366,7 +374,7 @@ impl EventHandler for Handler {
         // (including own) count toward the per-thread limit. This means
         // soft_limit=20 = 20 total bot messages in the thread (~10 per bot
         // in a two-bot ping-pong). (#483)
-        {
+        if matches!(self.bot_turn_accounting, BotTurnAccounting::Messages) {
             let thread_key = msg.channel_id.to_string();
             let mut tracker = self.bot_turns.lock().await;
             if msg.author.bot {
@@ -461,9 +469,23 @@ impl EventHandler for Handler {
             {
                 tracker.on_human_message(&thread_key);
             }
+        } else if !msg.author.bot
+            && matches!(msg.kind, MessageType::Regular | MessageType::InlineReply)
+            && !msg.content.is_empty()
+        {
+            // Admission mode charges bot work at the dispatcher boundary, but
+            // passive human intervention must still open a fresh causal segment
+            // even when that human message is not itself admitted to the model.
+            // Discord thread IDs are channel IDs, matching ChannelRef::pool_key().
+            let reset_key = format!("discord:{}", msg.channel_id);
+            self.bot_admission_guard
+                .lock()
+                .await
+                .on_human_message(&reset_key);
         }
 
-        // Ignore own messages (after counting toward bot turns above)
+        // Ignore own messages (after legacy counting above; admission mode
+        // never counts them because they never form an admitted model batch)
         if msg.author.id == bot_id {
             return;
         }

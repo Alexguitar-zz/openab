@@ -134,30 +134,29 @@ base_url = "http://192.168.1.100:8080/v1"
 
 ## Helm Chart (Kubernetes)
 
-When deploying via the openab Helm chart, STT is a first-class config block — no manual configmap patching needed:
+Chart v0.10+ uses Helm values only for Kubernetes-side secret/env wiring. `agents.<name>.stt.enabled` and `agents.<name>.stt.apiKey` inject `STT_API_KEY`; STT behavior itself belongs in `configToml`.
+
+Add or merge this section into the `config.toml` you deploy:
+
+```toml
+[stt]
+enabled = true
+api_key = "${STT_API_KEY}"
+model = "whisper-large-v3-turbo"            # optional; this is the default
+base_url = "https://api.groq.com/openai/v1" # optional; this is the default
+echo_transcript = true                      # optional; default false
+```
+
+Then deploy the file and wire the key:
 
 ```bash
 helm upgrade openab openab/openab \
+  --set-file agents.kiro.configToml=./config.toml \
   --set agents.kiro.stt.enabled=true \
-  --set agents.kiro.stt.apiKey=gsk_xxx
+  --set-literal agents.kiro.stt.apiKey=gsk_xxx
 ```
 
-The API key is stored in a K8s Secret and injected as an env var (never in plaintext in the configmap). You can also customize model and endpoint:
-
-```bash
-helm upgrade openab openab/openab \
-  --set agents.kiro.stt.enabled=true \
-  --set agents.kiro.stt.apiKey=gsk_xxx \
-  --set agents.kiro.stt.model=whisper-large-v3-turbo \
-  --set agents.kiro.stt.baseUrl=https://api.groq.com/openai/v1
-```
-
-```bash
-helm upgrade openab openab/openab \
-  --set agents.kiro.stt.enabled=true \
-  --set agents.kiro.stt.apiKey=gsk_xxx \
-  --set agents.kiro.stt.echoTranscript=true    # opt in to transcript echo
-```
+The API key is stored in a K8s Secret and injected as `STT_API_KEY` (never in plaintext in the ConfigMap). `stt.model`, `stt.baseUrl`, and `stt.echoTranscript` are not live Helm values in chart v0.10+; use the snake_case TOML keys above.
 
 ## Disabling STT
 

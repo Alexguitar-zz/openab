@@ -188,9 +188,11 @@ BotA in thread: here's my analysis
 |-----|------|---------|-------------|
 | `allow_bot_messages` | string | `"off"` | `"off"` — ignore bot messages. `"mentions"` — only process bot messages that @mention this bot. `"all"` — process all bot messages (capped by `max_bot_turns`). |
 | `trusted_bot_ids` | string[] | `[]` | Whitelist of bot IDs. For Slack, entries may be Bot User IDs (`U...`) or Bot IDs (`B...`); `U...` matching requires `users:read` so OpenAB can call `bots.info`. Empty = any bot (mode permitting). **Admission override:** a trusted bot that @mentions this bot bypasses `allow_bot_messages` mode entirely (treated as human @mention). |
-| `max_bot_turns` | u32 | `20` | Max consecutive bot turns per thread before throttling. A human message resets the counter. |
+| `max_bot_turns` | u32 | `100` | Soft cap on consecutive bot turns per thread before throttling. A human message resets the counter. In `admissions` accounting this means consecutive no-progress bot-caused model admissions. |
+| `bot_turn_accounting` | string | `"messages"` | `"messages"` preserves legacy ingest-time counting of every bot-authored transport message. `"admissions"` counts only bot-caused batches immediately before model entry. |
+| `max_bot_admissions_per_hour` | u32 | `0` | Admissions mode only: optional rolling one-hour cap on bot-caused model admissions. `0` disables the hourly fuse. |
 
-> **Safety:** When `allow_bot_messages = "all"`, a separate hardcoded cap of 10 consecutive bot turns applies regardless of `max_bot_turns`.
+> **Safety:** A compiled-in hard cap of 1000 consecutive bot turns/admissions is always enforced. There is no separate hardcoded cap of 10 for `allow_bot_messages = "all"`.
 
 ### Example config.toml
 
@@ -203,31 +205,47 @@ allow_bot_messages = "mentions"
 # Default is empty — any bot is allowed (mode permitting).
 # Set trusted_bot_ids to restrict which bots can interact.
 trusted_bot_ids = ["1111111111", "2222222222"]
-# Default is 20. Cap consecutive bot turns to prevent runaway loops.
+# Default is 100. Cap consecutive bot turns to prevent runaway loops.
 max_bot_turns = 10
+
+# Optional: count model admissions instead of transport messages.
+# bot_turn_accounting = "admissions"
+# max_bot_admissions_per_hour = 80
 ```
 
 ### Helm chart
 
-Same keys are settable from chart values under `agents.<name>.discord` and
-`agents.<name>.slack` using camelCase (Helm convention):
+Chart v0.10+ does not render camelCase adapter behavior fields such as
+`allowBotMessages` or `maxBotTurns` into `config.toml`. Write those keys in
+snake_case inside `agents.<name>.configToml` instead:
 
 ```yaml
 agents:
   claude:
-    discord:
-      allowBotMessages: "mentions"
-      trustedBotIds: ["1111111111", "2222222222"]
-      maxBotTurns: 50
-    slack:
-      allowBotMessages: "mentions"
-      trustedBotIds: ["U1111111111", "U2222222222"]
-      maxBotTurns: 50
+    configToml: |
+      [discord]
+      bot_token = "${DISCORD_BOT_TOKEN}"
+      allow_bot_messages = "mentions"
+      trusted_bot_ids = ["1111111111", "2222222222"]
+      bot_turn_accounting = "admissions"
+      max_bot_turns = 32
+      max_bot_admissions_per_hour = 80
+
+      [slack]
+      bot_token = "${SLACK_BOT_TOKEN}"
+      app_token = "${SLACK_APP_TOKEN}"
+      allow_bot_messages = "mentions"
+      trusted_bot_ids = ["U1111111111", "U2222222222"]
+      bot_turn_accounting = "admissions"
+      max_bot_turns = 32
+      max_bot_admissions_per_hour = 80
 ```
 
-When `maxBotTurns` is omitted from values, the Rust default of 20
-applies. The hard cap of 100 is compiled-in
-(`HARD_BOT_TURN_LIMIT` in `src/bot_turns.rs`) and is not chart-tunable.
+The chart fails fast if `maxBotTurns`, `botTurnAccounting`, or
+`maxBotAdmissionsPerHour` is placed under `agents.<name>.discord` or
+`agents.<name>.slack`, because those values would otherwise be dead fields.
+When omitted from TOML, the Rust default `max_bot_turns = 100` applies. The
+compiled-in hard cap is 1000 (`HARD_BOT_TURN_LIMIT`) and is not chart-tunable.
 
 ---
 
@@ -253,7 +271,7 @@ Layer 3 — Human → Multiple Bots (Thread)
     "multibot-mentions"         →  Must @mention once 2+ bots are involved
 
 Layer 4 — Bot → Bot (Thread)
-  Config: allow_bot_messages, trusted_bot_ids, max_bot_turns
+  Config: allow_bot_messages, trusted_bot_ids, bot-turn accounting
     "off"                       →  Bots ignore other bots
     "mentions"                  →  Only if explicitly @mentioned by a bot
     "all"                       →  All involved bots respond (capped)

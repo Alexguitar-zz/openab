@@ -105,7 +105,9 @@ cargo check --target x86_64-pc-windows-gnu
 Before merging any chart change:
 
 ```bash
-helm template test charts/openab
+# Chart v0.10+ requires a runtime config source for every enabled agent.
+# Use a minimal local TOML file for the first smoke render.
+helm template test charts/openab --set-file agents.kiro.configToml=/path/to/config.toml
 helm template test charts/openab --set agents.kiro.enabled=false
 ```
 

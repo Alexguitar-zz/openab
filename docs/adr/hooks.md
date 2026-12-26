@@ -196,26 +196,33 @@ Exactly one of `script`, `inline`, or `url` must be set. Setting multiple is a c
 
 ## 5. Helm Chart Integration
 
-The Helm chart adds optional support for:
+Chart v0.10+ no longer renders hook configuration from camelCase Helm values.
+Earlier examples such as `agents.<name>.hooks.preBoot` are obsolete: write the
+hook in `configToml` using the runtime TOML schema instead.
 
-1. **Bootstrap script via ConfigMap:**
+1. **Bootstrap script via `configToml`:**
 
 ```yaml
 # values.yaml
 agents:
   kiro:
-    hooks:
-      preBoot:
-        enabled: true
-        script: |
-          #!/bin/sh
-          set -e
-          # Clone agent config if not present
-          if [ ! -f "$HOME/AGENTS.md" ]; then
-            git clone --depth 1 https://github.com/org/config /tmp/cfg
-            cp /tmp/cfg/AGENTS.md "$HOME/"
-            cp -r /tmp/cfg/bin/ "$HOME/bin/"
-          fi
+    configToml: |
+      [hooks.pre_boot]
+      timeout_seconds = 60
+      on_failure = "abort"
+      inline = """
+      #!/bin/sh
+      set -e
+      # Clone agent config if not present
+      if [ ! -f "$HOME/AGENTS.md" ]; then
+        git clone --depth 1 https://github.com/org/config /tmp/cfg
+        cp /tmp/cfg/AGENTS.md "$HOME/"
+        cp -r /tmp/cfg/bin/ "$HOME/bin/"
+      fi
+      """
+
+      [agent]
+      command = "kiro-cli"
 ```
 
 2. **initContainer (opt-in):**
@@ -223,7 +230,7 @@ agents:
 ```yaml
 agents:
   kiro:
-    initContainers:
+    extraInitContainers:
       - name: fetch-config
         image: alpine/git
         command: ["git", "clone", "--depth", "1", "https://github.com/org/config", "/data/home/config"]
@@ -335,40 +342,44 @@ The enterprise platform team maintains a single `values-prod.yaml`. No custom Do
 # values-prod.yaml
 agents:
   kiro:
-    hooks:
-      preBoot:
-        enabled: true
-        timeoutSeconds: 120
-        onFailure: abort
-        env:
-          BOOTSTRAP_BASE_URI: "s3://acme-openab/base.tar.gz"
-          BOOTSTRAP_PERSONAL_URI: "s3://acme-openab/teams/platform/alice/"
-        script: |
-          #!/bin/sh
-          set -e
+    serviceAccountName: openab-agent   # provision/annotate the SA out of band for IRSA
+    env:
+      BOOTSTRAP_BASE_URI: "s3://acme-openab/base.tar.gz"
+      BOOTSTRAP_PERSONAL_URI: "s3://acme-openab/teams/platform/alice/"
+    configToml: |
+      [hooks.pre_boot]
+      timeout_seconds = 120
+      on_failure = "abort"
+      inline = '''
+      #!/bin/sh
+      set -e
 
-          # Self-bootstrap AWS CLI (persists on PVC)
-          if [ ! -x "$HOME/bin/aws" ]; then
-            mkdir -p "$HOME/bin"
-            curl -s "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscli.zip
-            unzip -q /tmp/awscli.zip -d /tmp
-            /tmp/aws/install --install-dir "$HOME/aws-cli" --bin-dir "$HOME/bin"
-            rm -rf /tmp/awscli.zip /tmp/aws
-          fi
-          export PATH="$HOME/bin:$PATH"
+      # Self-bootstrap AWS CLI (persists on PVC)
+      if [ ! -x "$HOME/bin/aws" ]; then
+        mkdir -p "$HOME/bin"
+        curl -s "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o /tmp/awscli.zip
+        unzip -q /tmp/awscli.zip -d /tmp
+        /tmp/aws/install --install-dir "$HOME/aws-cli" --bin-dir "$HOME/bin"
+        rm -rf /tmp/awscli.zip /tmp/aws
+      fi
+      export PATH="$HOME/bin:$PATH"
 
-          # Layer 1: org-wide base (one-time)
-          if [ ! -f "$HOME/.bootstrapped" ]; then
-            aws s3 cp "$BOOTSTRAP_BASE_URI" - | tar xz -C "$HOME"
-            touch "$HOME/.bootstrapped"
-          fi
+      # Layer 1: org-wide base (one-time)
+      if [ ! -f "$HOME/.bootstrapped" ]; then
+        aws s3 cp "$BOOTSTRAP_BASE_URI" - | tar xz -C "$HOME"
+        touch "$HOME/.bootstrapped"
+      fi
 
-          # Layer 2: team/user personalization (always fresh)
-          aws s3 sync "$BOOTSTRAP_PERSONAL_URI" "$HOME/"
-    serviceAccount:
-      annotations:
-        eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/openab-agent
+      # Layer 2: team/user personalization (always fresh)
+      aws s3 sync "$BOOTSTRAP_PERSONAL_URI" "$HOME/"
+      '''
+
+      [agent]
+      command = "kiro-cli"
 ```
+
+The referenced ServiceAccount is provisioned outside the chart, for example with
+`eks.amazonaws.com/role-arn: arn:aws:iam::123456789012:role/openab-agent`.
 
 Deploy:
 ```bash

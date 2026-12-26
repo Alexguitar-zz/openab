@@ -122,17 +122,43 @@ See [docs/line.md](docs/line.md) for the full setup guide. Requires the standalo
 helm repo add openab https://openabdev.github.io/openab
 helm repo update
 
-helm install openab openab/openab \
-  --set agents.kiro.discord.botToken="$DISCORD_BOT_TOKEN" \
-  --set-string 'agents.kiro.discord.allowedChannels[0]=YOUR_CHANNEL_ID'
+# Discord runtime config
+cat > config.toml <<'EOF'
+[discord]
+bot_token = "${DISCORD_BOT_TOKEN}"
+allowed_channels = ["YOUR_CHANNEL_ID"]
 
-# Slack
+[agent]
+command = "kiro-cli"
+args = ["acp", "--trust-all-tools"]
+working_dir = "/home/agent"
+EOF
+
 helm install openab openab/openab \
+  --set-file agents.kiro.configToml=./config.toml \
+  --set-literal agents.kiro.discord.botToken="$DISCORD_BOT_TOKEN"
+
+# Slack runtime config
+cat > config.toml <<'EOF'
+[slack]
+bot_token = "${SLACK_BOT_TOKEN}"
+app_token = "${SLACK_APP_TOKEN}"
+allowed_channels = ["C0123456789"]
+
+[agent]
+command = "kiro-cli"
+args = ["acp", "--trust-all-tools"]
+working_dir = "/home/agent"
+EOF
+
+helm install openab openab/openab \
+  --set-file agents.kiro.configToml=./config.toml \
   --set agents.kiro.slack.enabled=true \
-  --set agents.kiro.slack.botToken="$SLACK_BOT_TOKEN" \
-  --set agents.kiro.slack.appToken="$SLACK_APP_TOKEN" \
-  --set-string 'agents.kiro.slack.allowedChannels[0]=C0123456789'
+  --set-literal agents.kiro.slack.botToken="$SLACK_BOT_TOKEN" \
+  --set-literal agents.kiro.slack.appToken="$SLACK_APP_TOKEN"
 ```
+
+Chart v0.10+ does not render adapter behavior such as channel allowlists from Helm values. Helm wires tokens and Kubernetes resources; runtime behavior is authoritative in `configToml` (or `configUrl`).
 
 For additional Helm values such as `fullnameOverride`, `nameOverride`, `envFrom`, and `agentsMd`, see [charts/openab/README.md](charts/openab/README.md).
 
