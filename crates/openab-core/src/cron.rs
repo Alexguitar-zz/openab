@@ -4,10 +4,11 @@ use crate::format;
 use chrono::{Timelike, Utc};
 use chrono_tz::Tz;
 use cron::Schedule;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::SystemTime;
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -382,11 +383,203 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum CronJobSource {
+    Baseline,
+    Usercron,
+}
+
+impl CronJobSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Usercron => "usercron",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum CronJobIdentity {
+    Id(String),
+    Fallback(String),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct CronJobKey {
+    source: CronJobSource,
+    identity: CronJobIdentity,
+    duplicate_ordinal: usize,
+}
+
+impl std::fmt::Display for CronJobKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let source = self.source.as_str();
+        let duplicate_suffix = if self.duplicate_ordinal == 0 {
+            String::new()
+        } else {
+            format!("#{}", self.duplicate_ordinal + 1)
+        };
+        match &self.identity {
+            CronJobIdentity::Id(id) => write!(f, "{source}:id:{id}{duplicate_suffix}"),
+            CronJobIdentity::Fallback(digest) => {
+                write!(f, "{source}:fallback:{}{duplicate_suffix}", &digest[..12])
+            }
+        }
+    }
+}
+
+fn sha256_hex_parts(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn cron_job_identity(job: &CronJobConfig) -> CronJobIdentity {
+    if let Some(id) = non_empty_opt(job.id.as_deref()) {
+        return CronJobIdentity::Id(id.to_owned());
+    }
+    let digest = sha256_hex_parts(&[
+        job.schedule.as_str(),
+        job.timezone.as_str(),
+        job.platform.as_str(),
+        job.channel.as_str(),
+        job.thread_id.as_deref().unwrap_or(""),
+        job.sender_name.as_str(),
+        job.message.as_str(),
+    ]);
+    CronJobIdentity::Fallback(digest)
+}
+
+#[derive(Clone, Debug)]
+struct InFlightOwner {
+    job_id: Option<String>,
+    job_key: String,
+    schedule: String,
+    channel: String,
+    thread_id: Option<String>,
+    platform: String,
+    source: CronJobSource,
+    job_index: usize,
+    started_at: String,
+}
+
+impl InFlightOwner {
+    fn new(job: &ParsedJob, job_index: usize) -> Self {
+        Self {
+            job_id: job.config.id.clone(),
+            job_key: job.key.to_string(),
+            schedule: job.config.schedule.clone(),
+            channel: job.config.channel.clone(),
+            thread_id: job.config.thread_id.clone(),
+            platform: job.config.platform.clone(),
+            source: job.key.source,
+            job_index,
+            started_at: Utc::now().to_rfc3339(),
+        }
+    }
+}
+
+type InFlightMap = HashMap<CronJobKey, InFlightOwner>;
+type SharedInFlight = Arc<StdMutex<InFlightMap>>;
+
+fn lock_in_flight(set: &SharedInFlight) -> std::sync::MutexGuard<'_, InFlightMap> {
+    set.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+const CRON_OVERLAP_ALERT_THRESHOLD: usize = 2;
+
+#[derive(Debug, Default)]
+struct OverlapSkipState {
+    consecutive: usize,
+    alerted: bool,
+    alert_in_progress: bool,
+}
+
+type OverlapSkipMap = HashMap<CronJobKey, OverlapSkipState>;
+type SharedOverlapSkips = Arc<StdMutex<OverlapSkipMap>>;
+
+fn lock_overlap_skips(
+    skips: &SharedOverlapSkips,
+) -> std::sync::MutexGuard<'_, OverlapSkipMap> {
+    skips.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Count consecutive overlap skips for one stable key. The first skip is an
+/// ordinary fire-and-forget overlap; the second consecutive skipped fire is a
+/// degradation incident and gets one fail-loud attempt. `alert_in_progress`
+/// suppresses duplicate posts while the adapter send is still in flight.
+fn record_overlap_skip(skips: &mut OverlapSkipMap, key: &CronJobKey) -> Option<usize> {
+    let state = skips.entry(key.clone()).or_default();
+    state.consecutive = state.consecutive.saturating_add(1);
+    if state.consecutive >= CRON_OVERLAP_ALERT_THRESHOLD
+        && !state.alerted
+        && !state.alert_in_progress
+    {
+        state.alert_in_progress = true;
+        return Some(state.consecutive);
+    }
+    None
+}
+
+fn finish_overlap_skip_alert(skips: &mut OverlapSkipMap, key: &CronJobKey, succeeded: bool) {
+    if let Some(state) = skips.get_mut(key) {
+        state.alert_in_progress = false;
+        if succeeded {
+            state.alerted = true;
+        }
+    }
+}
+
+fn clear_overlap_skip(skips: &mut OverlapSkipMap, key: &CronJobKey) {
+    skips.remove(key);
+}
+
+fn is_doorbell_like_job(config: &CronJobConfig) -> bool {
+    config
+        .id
+        .as_deref()
+        .is_some_and(|id| id.starts_with("xtalk-doorbell-"))
+        || config.sender_name == "xtalk-doorbell"
+}
+
+fn overlap_skip_alert_message(
+    job: &CronJobConfig,
+    key: &CronJobKey,
+    owner: &InFlightOwner,
+    consecutive_skips: usize,
+) -> String {
+    format!(
+        "🚨 cronjob overlap fail-loud: doorbell job `{}` (`{}`) has skipped {} consecutive fire ticks because the previous execution is still running.\nthread=`{}` schedule=`{}` owner_started_at=`{}`\nNo new turn is admitted for this stable key until the previous turn exits; investigate a stuck or overlong session turn.",
+        job.id.as_deref().unwrap_or(""),
+        key,
+        consecutive_skips,
+        job.thread_id.as_deref().unwrap_or(&job.channel),
+        job.schedule,
+        owner.started_at,
+    )
+}
+
+fn admit_in_flight(
+    running: &mut HashMap<CronJobKey, InFlightOwner>,
+    job: &ParsedJob,
+    job_index: usize,
+) -> Result<(), InFlightOwner> {
+    if let Some(owner) = running.get(&job.key) {
+        return Err(owner.clone());
+    }
+    running.insert(job.key.clone(), InFlightOwner::new(job, job_index));
+    Ok(())
+}
+
 /// A parsed, ready-to-evaluate cron job.
 struct ParsedJob {
     schedule: Schedule,
     tz: Tz,
     config: CronJobConfig,
+    key: CronJobKey,
     usercron_path: Option<PathBuf>,
 }
 
@@ -396,24 +589,41 @@ fn parse_job_list(
     source: &str,
     usercron_path: Option<&Path>,
 ) -> Vec<ParsedJob> {
-    configs.iter().filter(|job| {
+    let job_source = if usercron_path.is_some() {
+        CronJobSource::Usercron
+    } else {
+        CronJobSource::Baseline
+    };
+    let mut identity_counts: HashMap<CronJobIdentity, usize> = HashMap::new();
+    let key_parts: Vec<(CronJobIdentity, usize)> = configs
+        .iter()
+        .map(|job| {
+            let identity = cron_job_identity(&normalize_job_config(job));
+            let count = identity_counts.entry(identity.clone()).or_insert(0);
+            let duplicate_ordinal = *count;
+            *count += 1;
+            (identity, duplicate_ordinal)
+        })
+        .collect();
+
+    let mut parsed = Vec::new();
+    for (config_index, job) in configs.iter().enumerate() {
         if !job.enabled {
             info!(schedule = %job.schedule, channel = %job.channel, source, "cronjob disabled, skipping");
+            continue;
         }
-        job.enabled
-    }).filter_map(|job| {
         let schedule = match parse_cron_expr(&job.schedule) {
             Ok(s) => s,
             Err(e) => {
                 error!(schedule = %job.schedule, error = %e, source, "invalid cron expression, skipping");
-                return None;
+                continue;
             }
         };
         let tz: Tz = match job.timezone.parse() {
             Ok(t) => t,
             Err(e) => {
                 error!(timezone = %job.timezone, error = %e, source, "invalid timezone, skipping");
-                return None;
+                continue;
             }
         };
         info!(
@@ -422,13 +632,20 @@ fn parse_job_list(
             message = %job.message, source,
             "cronjob registered"
         );
-        Some(ParsedJob {
+        let (identity, duplicate_ordinal) = key_parts[config_index].clone();
+        parsed.push(ParsedJob {
             schedule,
             tz,
             config: normalize_job_config(job),
+            key: CronJobKey {
+                source: job_source,
+                identity,
+                duplicate_ordinal,
+            },
             usercron_path: usercron_path.map(Path::to_path_buf),
-        })
-    }).collect()
+        });
+    }
+    parsed
 }
 
 /// Canonicalize optional identifiers so blank values behave like omitted ones.
@@ -491,7 +708,8 @@ pub async fn run_scheduler(
         "cron scheduler started"
     );
 
-    let in_flight: Arc<Mutex<HashSet<usize>>> = Arc::new(Mutex::new(HashSet::new()));
+    let in_flight: SharedInFlight = Arc::new(StdMutex::new(HashMap::new()));
+    let overlap_skips: SharedOverlapSkips = Arc::new(StdMutex::new(HashMap::new()));
     // Serialize usercron read-modify-write updates so concurrent jobs do not
     // overwrite each other's enabled/thread_id changes.
     let usercron_write_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
@@ -522,10 +740,8 @@ pub async fn run_scheduler(
                     if current_mtime != last_usercron_mtime {
                         let configs = load_usercron_file(path, &platform_refs);
                         info!(count = configs.len(), path = %path.display(), "usercron file changed, reloading");
-                        // Keep in-flight indices across reload. A scheduler writeback
-                        // (thread_id or enabled=false) changes mtime deterministically;
-                        // clearing usercron indices here would allow the same job to
-                        // overlap on the next tick while its previous run is still active.
+                        // Hot reload may compress or reorder the usercron array; overlap
+                        // state therefore uses stable job keys rather than array positions.
                         usercron_jobs =
                             parse_job_list(&configs, "cronjob.toml", Some(path.as_path()));
                         last_usercron_mtime = current_mtime;
@@ -534,28 +750,109 @@ pub async fn run_scheduler(
 
                 // Evaluate all jobs: baseline first, then usercron
                 let all_jobs = baseline_jobs.iter().chain(usercron_jobs.iter());
-                for (idx, job) in all_jobs.enumerate() {
+                for (job_index, job) in all_jobs.enumerate() {
                     if !should_fire(&job.schedule, job.tz) {
                         continue;
                     }
                     {
-                        let running = in_flight.lock().await;
-                        if running.contains(&idx) {
-                            warn!(schedule = %job.config.schedule, channel = %job.config.channel, "skipping cronjob, previous execution still running");
+                        let mut running = lock_in_flight(&in_flight);
+                        if let Err(owner) = admit_in_flight(&mut running, job, job_index) {
+                            warn!(
+                                schedule = %job.config.schedule,
+                                channel = %job.config.channel,
+                                platform = %job.config.platform,
+                                job_id = job.config.id.as_deref().unwrap_or(""),
+                                thread_id = job.config.thread_id.as_deref().unwrap_or(""),
+                                job_index,
+                                job_key = %job.key,
+                                source = job.key.source.as_str(),
+                                owner_job_id = owner.job_id.as_deref().unwrap_or(""),
+                                owner_job_key = %owner.job_key,
+                                owner_schedule = %owner.schedule,
+                                owner_channel = %owner.channel,
+                                owner_thread_id = owner.thread_id.as_deref().unwrap_or(""),
+                                owner_platform = %owner.platform,
+                                owner_job_index = owner.job_index,
+                                owner_source = owner.source.as_str(),
+                                owner_started_at = %owner.started_at,
+                                "skipping cronjob, previous execution still running"
+                            );
+                            let alert_threshold_crossed = {
+                                let mut skips = lock_overlap_skips(&overlap_skips);
+                                record_overlap_skip(&mut skips, &job.key)
+                            };
+                            if let Some(consecutive_skips) = alert_threshold_crossed {
+                                error!(
+                                    job_id = job.config.id.as_deref().unwrap_or(""),
+                                    thread_id = job.config.thread_id.as_deref().unwrap_or(""),
+                                    job_key = %job.key,
+                                    consecutive_skips,
+                                    owner_started_at = %owner.started_at,
+                                    "cronjob overlap skip threshold reached"
+                                );
+                                if is_doorbell_like_job(&job.config) {
+                                    if let Some(adapter) = adapters.get(&job.config.platform).cloned() {
+                                        let alert_channel = ChannelRef {
+                                            platform: job.config.platform.clone(),
+                                            channel_id: job.config.channel.clone(),
+                                            thread_id: job.config.thread_id.clone(),
+                                            parent_id: None,
+                                            origin_event_id: None,
+                                        };
+                                        let alert_text = overlap_skip_alert_message(
+                                            &job.config,
+                                            &job.key,
+                                            &owner,
+                                            consecutive_skips,
+                                        );
+                                        let skip_key = job.key.clone();
+                                        let overlap_skips = overlap_skips.clone();
+                                        tasks.spawn(async move {
+                                            let send_result =
+                                                adapter.send_message(&alert_channel, &alert_text).await;
+                                            let succeeded = match send_result {
+                                                Ok(_) => true,
+                                                Err(e) => {
+                                                    error!(error = %e, job_key = %skip_key, "failed to post cronjob overlap alert");
+                                                    false
+                                                }
+                                            };
+                                            let mut skips = lock_overlap_skips(&overlap_skips);
+                                            finish_overlap_skip_alert(&mut skips, &skip_key, succeeded);
+                                        });
+                                    } else {
+                                        error!(
+                                            platform = %job.config.platform,
+                                            job_key = %job.key,
+                                            "cannot post cronjob overlap alert: platform adapter missing"
+                                        );
+                                        let mut skips = lock_overlap_skips(&overlap_skips);
+                                        finish_overlap_skip_alert(&mut skips, &job.key, false);
+                                    }
+                                } else {
+                                    let mut skips = lock_overlap_skips(&overlap_skips);
+                                    finish_overlap_skip_alert(&mut skips, &job.key, true);
+                                }
+                            }
                             continue;
                         }
+                        clear_overlap_skip(&mut lock_overlap_skips(&overlap_skips), &job.key);
                     }
                     info!(
                         schedule = %job.config.schedule,
                         channel = %job.config.channel,
                         platform = %job.config.platform,
+                        job_id = job.config.id.as_deref().unwrap_or(""),
+                        thread_id = job.config.thread_id.as_deref().unwrap_or(""),
+                        job_index,
+                        job_key = %job.key,
                         message = %job.config.message,
                         sender = %job.config.sender_name,
                         "🔔 cronjob fired"
                     );
-                    in_flight.lock().await.insert(idx);
 
                     let config = job.config.clone();
+                    let key = job.key.clone();
                     let usercron_path = job.usercron_path.clone();
                     let router = router.clone();
                     let adapters = adapters.clone();
@@ -563,7 +860,7 @@ pub async fn run_scheduler(
                     let usercron_write_lock = usercron_write_lock.clone();
                     tasks.spawn(async move {
                         fire_cronjob(
-                            idx,
+                            key,
                             &config,
                             usercron_path,
                             &router,
@@ -588,33 +885,78 @@ pub async fn run_scheduler(
     }
 }
 
-/// RAII guard that removes a job index from the in-flight set on drop.
+/// RAII guard that removes a job key from the in-flight map on drop.
 struct InFlightGuard {
-    idx: usize,
-    set: Arc<Mutex<HashSet<usize>>>,
+    key: CronJobKey,
+    set: SharedInFlight,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let idx = self.idx;
-        let set = self.set.clone();
-        tokio::spawn(async move {
-            set.lock().await.remove(&idx);
-        });
+        lock_in_flight(&self.set).remove(&self.key);
     }
 }
 
+const CRON_TRIGGER_TRUNCATED_NOTICE: &str =
+    "\n\n...\n(full cron prompt sent to agent; visible trigger truncated)";
+
+fn utf16_prefix(s: &str, limit: usize) -> String {
+    let mut truncated = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let width = ch.len_utf16();
+        if used + width > limit {
+            break;
+        }
+        used += width;
+        truncated.push(ch);
+    }
+    truncated
+}
+
+/// Build the visible trigger message, truncating it to the adapter's message
+/// limit while leaving the full prompt untouched for the agent turn.
+///
+/// The budget is measured conservatively in UTF-16 code units because Discord
+/// enforces its 2000-character cap that way; for other platforms this is still
+/// a valid subset of their character budget.
+fn cron_trigger_message(sender_name: &str, message: &str, limit: usize) -> String {
+    let prefix = format!("🕐 [{sender_name}]: ");
+    let full = format!("{prefix}{message}");
+    if full.encode_utf16().count() <= limit {
+        return full;
+    }
+
+    let prefix_units = prefix.encode_utf16().count();
+    if prefix_units >= limit {
+        return utf16_prefix(&prefix, limit);
+    }
+
+    let notice_units = CRON_TRIGGER_TRUNCATED_NOTICE.encode_utf16().count();
+    if prefix_units + notice_units >= limit {
+        let message_budget = limit - prefix_units;
+        return format!("{prefix}{}", utf16_prefix(message, message_budget));
+    }
+
+    let message_budget = limit - prefix_units - notice_units;
+    format!(
+        "{prefix}{}{}",
+        utf16_prefix(message, message_budget),
+        CRON_TRIGGER_TRUNCATED_NOTICE
+    )
+}
+
 async fn fire_cronjob(
-    idx: usize,
+    key: CronJobKey,
     job: &CronJobConfig,
     usercron_path: Option<PathBuf>,
     router: &Arc<AdapterRouter>,
     adapters: &HashMap<String, Arc<dyn ChatAdapter>>,
-    in_flight: Arc<Mutex<HashSet<usize>>>,
+    in_flight: SharedInFlight,
     usercron_write_lock: Arc<Mutex<()>>,
 ) {
     let _guard = InFlightGuard {
-        idx,
+        key,
         set: in_flight,
     };
 
@@ -691,11 +1033,9 @@ async fn fire_cronjob(
         origin_event_id: None,
     };
 
+    let trigger_text = cron_trigger_message(&job.sender_name, &job.message, adapter.message_limit());
     let trigger_msg = match adapter
-        .send_message(
-            &thread_channel,
-            &format!("🕐 [{}]: {}", job.sender_name, job.message),
-        )
+        .send_message(&thread_channel, &trigger_text)
         .await
     {
         Ok(msg) => msg,
@@ -1758,6 +2098,260 @@ message = "a"
     }
 
     #[test]
+    fn cron_key_with_id_survives_hot_reload_edits() {
+        let usercron = Path::new("/tmp/cronjob.toml");
+        let mut before = test_cron_job();
+        before.id = Some("stable-id".into());
+        let before_key = parse_job_list(&[before.clone()], "test", Some(usercron))[0]
+            .key
+            .clone();
+
+        let mut after = before;
+        after.schedule = "0 8 * * *".into();
+        after.message = "edited prompt".into();
+        let after_key = parse_job_list(&[after], "test", Some(usercron))[0]
+            .key
+            .clone();
+
+        assert_eq!(before_key, after_key);
+    }
+
+    #[test]
+    fn cron_keys_are_namespaced_by_source() {
+        let usercron = Path::new("/tmp/cronjob.toml");
+        let mut job = test_cron_job();
+        job.id = Some("shared-id".into());
+
+        let baseline_key = parse_job_list(&[job.clone()], "test", None)[0].key.clone();
+        let usercron_key = parse_job_list(&[job], "test", Some(usercron))[0]
+            .key
+            .clone();
+
+        assert_ne!(baseline_key, usercron_key);
+    }
+
+    #[test]
+    fn cron_key_fallback_is_stable_across_unrelated_reordering() {
+        let usercron = Path::new("/tmp/cronjob.toml");
+        let mut target = test_cron_job();
+        target.id = None;
+        target.message = "target".into();
+        let mut other = test_cron_job();
+        other.id = None;
+        other.message = "other".into();
+
+        let initial = parse_job_list(&[other.clone(), target.clone()], "test", Some(usercron));
+        let reloaded = parse_job_list(&[target.clone(), other], "test", Some(usercron));
+
+        assert_eq!(initial[0].key, reloaded[1].key);
+        assert_eq!(initial[1].key, reloaded[0].key);
+
+        let mut changed_message = target.clone();
+        changed_message.message = "changed".into();
+        let changed_message_key = parse_job_list(&[changed_message], "test", Some(usercron))[0]
+            .key
+            .clone();
+        assert_ne!(initial[1].key, changed_message_key);
+
+        let mut changed_timezone = target.clone();
+        changed_timezone.timezone = "Asia/Taipei".into();
+        let changed_timezone_key = parse_job_list(&[changed_timezone], "test", Some(usercron))[0]
+            .key
+            .clone();
+        assert_ne!(initial[1].key, changed_timezone_key);
+
+        let mut changed_sender = target.clone();
+        changed_sender.sender_name = "another-sender".into();
+        let changed_sender_key = parse_job_list(&[changed_sender], "test", Some(usercron))[0]
+            .key
+            .clone();
+        assert_ne!(initial[1].key, changed_sender_key);
+
+        let mut changed_thread = target;
+        changed_thread.thread_id = Some("thread-1".into());
+        let changed_thread_key = parse_job_list(&[changed_thread], "test", Some(usercron))[0]
+            .key
+            .clone();
+        assert_ne!(initial[1].key, changed_thread_key);
+    }
+
+    #[test]
+    fn hot_reload_shift_does_not_swallow_unrelated_job() {
+        let usercron = Path::new("/tmp/cronjob.toml");
+        let mut doorbell = test_cron_job();
+        doorbell.id = Some("doorbell".into());
+        doorbell.message = "doorbell".into();
+        let mut long_runner = test_cron_job();
+        long_runner.id = Some("long-runner".into());
+        long_runner.message = "long runner".into();
+        let mut remediation = test_cron_job();
+        remediation.id = Some("bootcard-remediation".into());
+        remediation.message = "bootcard remediation".into();
+        let mut appended = test_cron_job();
+        appended.id = Some("appended".into());
+        appended.message = "appended".into();
+
+        let initial = parse_job_list(
+            &[doorbell.clone(), long_runner.clone(), remediation.clone()],
+            "test",
+            Some(usercron),
+        );
+        let mut in_flight = HashMap::new();
+        admit_in_flight(&mut in_flight, &initial[1], 1).unwrap();
+
+        let mut disarmed_doorbell = doorbell.clone();
+        disarmed_doorbell.enabled = false;
+        let reloaded = parse_job_list(
+            &[disarmed_doorbell, long_runner, remediation, appended],
+            "test",
+            Some(usercron),
+        );
+
+        assert_eq!(reloaded[0].key, initial[1].key);
+        let owner = admit_in_flight(&mut in_flight, &reloaded[0], 0).unwrap_err();
+        assert_eq!(owner.job_id.as_deref(), Some("long-runner"));
+        assert_eq!(owner.job_key, reloaded[0].key.to_string());
+        admit_in_flight(&mut in_flight, &reloaded[1], 1).unwrap();
+        admit_in_flight(&mut in_flight, &reloaded[2], 2).unwrap();
+    }
+
+    #[test]
+    fn duplicate_fallback_definitions_keep_distinct_keys() {
+        let usercron = Path::new("/tmp/cronjob.toml");
+        let mut job = test_cron_job();
+        job.id = None;
+        let parsed = parse_job_list(&[job.clone(), job], "test", Some(usercron));
+
+        assert_eq!(parsed.len(), 2);
+        assert_ne!(parsed[0].key, parsed[1].key);
+        assert_eq!(parsed[0].key.duplicate_ordinal, 0);
+        assert_eq!(parsed[1].key.duplicate_ordinal, 1);
+    }
+
+    #[test]
+    fn disabled_duplicate_still_claims_its_fallback_ordinal() {
+        let usercron = Path::new("/tmp/cronjob.toml");
+        let mut job = test_cron_job();
+        job.id = None;
+        let mut disabled = job.clone();
+        disabled.enabled = false;
+        let parsed = parse_job_list(&[disabled, job], "test", Some(usercron));
+
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].key.duplicate_ordinal, 1);
+    }
+
+    #[test]
+    fn overlap_skip_alert_waits_for_second_consecutive_skip_and_dedupes() {
+        let usercron = Path::new("/tmp/cronjob.toml");
+        let mut job = test_cron_job();
+        job.id = Some("xtalk-doorbell-test".into());
+        let key = parse_job_list(&[job], "test", Some(usercron))[0].key.clone();
+        let mut skips = OverlapSkipMap::new();
+
+        assert_eq!(record_overlap_skip(&mut skips, &key), None);
+        assert_eq!(record_overlap_skip(&mut skips, &key), Some(2));
+        assert_eq!(
+            record_overlap_skip(&mut skips, &key),
+            None,
+            "an in-progress alert must suppress duplicate posts"
+        );
+
+        finish_overlap_skip_alert(&mut skips, &key, false);
+        assert_eq!(
+            record_overlap_skip(&mut skips, &key),
+            Some(4),
+            "failed alert posts are retried on the next overlap skip; skips during the in-flight post still count"
+        );
+
+        finish_overlap_skip_alert(&mut skips, &key, true);
+        assert_eq!(
+            record_overlap_skip(&mut skips, &key),
+            None,
+            "one successful alert is enough for a continuous overlap incident"
+        );
+
+        clear_overlap_skip(&mut skips, &key);
+        assert_eq!(
+            record_overlap_skip(&mut skips, &key),
+            None,
+            "successful admission resets the consecutive skip streak"
+        );
+    }
+
+    #[test]
+    fn overlap_skip_alert_message_carries_stable_key_owner_and_thread() {
+        let usercron = Path::new("/tmp/cronjob.toml");
+        let mut job = test_cron_job();
+        job.id = Some("xtalk-doorbell-123-456".into());
+        job.thread_id = Some("123".into());
+        let parsed = parse_job_list(&[job], "test", Some(usercron));
+        let mut running = HashMap::new();
+        admit_in_flight(&mut running, &parsed[0], 0).unwrap();
+        let owner = running.get(&parsed[0].key).unwrap();
+
+        let message = overlap_skip_alert_message(&parsed[0].config, &parsed[0].key, owner, 2);
+
+        assert!(message.contains("xtalk-doorbell-123-456"));
+        assert!(message.contains(&parsed[0].key.to_string()));
+        assert!(message.contains("thread=`123`"));
+        assert!(message.contains("owner_started_at=`"));
+        assert!(message.contains("2 consecutive fire ticks"));
+    }
+
+    #[test]
+    fn overlap_fail_loud_post_is_limited_to_doorbell_like_jobs() {
+        let mut doorbell = test_cron_job();
+        doorbell.id = Some("xtalk-doorbell-1-2".into());
+        assert!(is_doorbell_like_job(&doorbell));
+
+        let mut named = test_cron_job();
+        named.id = None;
+        named.sender_name = "xtalk-doorbell".into();
+        assert!(is_doorbell_like_job(&named));
+
+        let ordinary = test_cron_job();
+        assert!(!is_doorbell_like_job(&ordinary));
+    }
+
+    #[test]
+    fn cron_trigger_short_message_unchanged() {
+        assert_eq!(
+            cron_trigger_message("bot", "hello", 2000),
+            "🕐 [bot]: hello"
+        );
+    }
+
+    #[test]
+    fn cron_trigger_long_message_truncated_to_limit() {
+        let out = cron_trigger_message("bot", &"x".repeat(3000), 2000);
+        assert!(out.encode_utf16().count() <= 2000);
+        assert!(out.starts_with("🕐 [bot]: "));
+        assert!(out.ends_with(CRON_TRIGGER_TRUNCATED_NOTICE));
+        assert!(out.len() < "🕐 [bot]: ".len() + 3000);
+    }
+
+    #[test]
+    fn cron_trigger_tiny_limit_never_exceeds_budget() {
+        for limit in 0..40 {
+            let out = cron_trigger_message("sender-with-a-long-name", &"x".repeat(200), limit);
+            assert!(
+                out.encode_utf16().count() <= limit,
+                "limit {limit}: got {} units",
+                out.encode_utf16().count()
+            );
+        }
+    }
+
+    #[test]
+    fn cron_trigger_utf16_budget_does_not_split_astral_chars() {
+        assert_eq!(utf16_prefix("🔐🔐🔐", 5), "🔐🔐");
+        assert_eq!(utf16_prefix("🔐", 1), "");
+        let out = cron_trigger_message("bot", &"🔐".repeat(1500), 2000);
+        assert!(out.encode_utf16().count() <= 2000);
+    }
+
+    #[test]
     fn update_usercron_job_matches_padded_id_in_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cronjob.toml");
@@ -1964,6 +2558,129 @@ message = "second"
             disable_on_success_timeout_secs: 60,
             disable_on_success_working_dir: None,
         }
+    }
+
+    struct FailingSendAdapter;
+
+    #[async_trait::async_trait]
+    impl ChatAdapter for FailingSendAdapter {
+        fn platform(&self) -> &'static str {
+            "discord"
+        }
+
+        fn message_limit(&self) -> usize {
+            2000
+        }
+
+        async fn send_message(
+            &self,
+            _channel: &ChannelRef,
+            _content: &str,
+        ) -> anyhow::Result<crate::adapter::MessageRef> {
+            Err(anyhow::anyhow!("Message too large"))
+        }
+
+        async fn create_thread(
+            &self,
+            _channel: &ChannelRef,
+            _trigger_msg: &crate::adapter::MessageRef,
+            _title: &str,
+        ) -> anyhow::Result<ChannelRef> {
+            Err(anyhow::anyhow!("not used by this test"))
+        }
+
+        async fn add_reaction(
+            &self,
+            _msg: &crate::adapter::MessageRef,
+            _emoji: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn remove_reaction(
+            &self,
+            _msg: &crate::adapter::MessageRef,
+            _emoji: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn use_streaming(&self, _other_bot_present: bool) -> bool {
+            false
+        }
+    }
+
+    fn unused_router(openab_dir: &Path) -> Arc<AdapterRouter> {
+        use crate::acp::SessionPool;
+
+        let agent_cfg = crate::config::AgentConfig {
+            command: "/bin/true".into(),
+            args: vec![],
+            working_dir: "/tmp".into(),
+            env: std::collections::HashMap::new(),
+            inherit_env: vec![],
+            command_explicit: true,
+            session_new_meta: None,
+        };
+        let pool = Arc::new(SessionPool::new_in(
+            agent_cfg,
+            1,
+            crate::config::default_prompt_hard_timeout_secs()
+                .saturating_add(crate::config::default_hung_grace_secs()),
+            HashMap::new(),
+            openab_dir.to_path_buf(),
+        ));
+        Arc::new(AdapterRouter::new(
+            pool,
+            crate::config::ReactionsConfig::default(),
+            crate::markdown::TableMode::Off,
+            crate::config::default_prompt_hard_timeout_secs(),
+            crate::config::default_liveness_check_secs(),
+            std::collections::HashMap::new(),
+            std::path::PathBuf::from("/tmp"),
+        ))
+    }
+
+    #[tokio::test]
+    async fn send_failure_clears_inflight_key_for_retry() {
+        let mut job = test_cron_job();
+        job.disable_on_success = None;
+        job.disable_on_success_match = None;
+
+        let parsed = parse_job_list(&[job.clone()], "test", None);
+        let key = parsed[0].key.clone();
+        let in_flight: SharedInFlight = Arc::new(StdMutex::new(HashMap::new()));
+        {
+            let mut running = lock_in_flight(&in_flight);
+            admit_in_flight(&mut running, &parsed[0], 0).unwrap();
+        }
+        assert!(lock_in_flight(&in_flight).contains_key(&key));
+
+        let mut adapters: HashMap<String, Arc<dyn ChatAdapter>> = HashMap::new();
+        adapters.insert("discord".into(), Arc::new(FailingSendAdapter));
+        let dir = tempfile::tempdir().unwrap();
+        let router = unused_router(dir.path());
+
+        fire_cronjob(
+            key.clone(),
+            &job,
+            None,
+            &router,
+            &adapters,
+            in_flight.clone(),
+            Arc::new(Mutex::new(())),
+        )
+        .await;
+
+        assert!(
+            !lock_in_flight(&in_flight).contains_key(&key),
+            "send failure must release the stable in-flight key synchronously"
+        );
+        let mut running = lock_in_flight(&in_flight);
+        assert!(
+            admit_in_flight(&mut running, &parsed[0], 0).is_ok(),
+            "the same stable key must be admissible again after a failed send"
+        );
     }
 
     #[test]

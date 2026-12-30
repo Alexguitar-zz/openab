@@ -409,6 +409,7 @@ For an audit trail, record changes somewhere the agent cannot write: push commit
 - **Overlap protection**: If a previous execution of the same job is still running, the next tick is skipped.
 - **Isolation**: Cron failures are logged but never block interactive chat traffic.
 - **Usercron persistence**: For usercron jobs with an `id`, the scheduler may write `thread_id` and `enabled = false` back to `cronjob.toml` (see [Thread Behavior](#thread-behavior)).
+- **Long prompts**: The full configured `message` is always sent to the agent. If the visible trigger message would exceed the platform limit, only the visible trigger is truncated before delivery.
 - **Graceful shutdown**: In-flight cron tasks are waited on (up to 30 seconds) during shutdown.
 
 ## Sender Identity

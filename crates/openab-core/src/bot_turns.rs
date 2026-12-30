@@ -973,14 +973,16 @@ mod tests {
             guard.classify_batch("t1", &[bot_event("new episode")], 1003),
             TurnAction::Continue
         );
-        assert!(matches!(
-            guard.classify_batch("t1", &[bot_event("new episode still empty")], 1004),
-            TurnAction::WarnAndStop {
-                severity: TurnSeverity::Soft,
-                ..
-            },
+        assert!(
+            matches!(
+                guard.classify_batch("t1", &[bot_event("new episode still empty")], 1004),
+                TurnAction::WarnAndStop {
+                    severity: TurnSeverity::Soft,
+                    ..
+                }
+            ),
             "fresh progress must re-arm the per-episode soft warning"
-        ));
+        );
     }
 
     #[test]
@@ -1044,14 +1046,16 @@ mod tests {
             guard.classify_batch("t1", &[bot_event("next")], 1013),
             TurnAction::Continue
         );
-        assert!(matches!(
-            guard.classify_batch("t1", &[bot_event("third in window")], 1014),
-            TurnAction::WarnAndStop {
-                severity: TurnSeverity::Hard,
-                ..
-            },
+        assert!(
+            matches!(
+                guard.classify_batch("t1", &[bot_event("third in window")], 1014),
+                TurnAction::WarnAndStop {
+                    severity: TurnSeverity::Hard,
+                    ..
+                }
+            ),
             "a later rate-limit episode must produce its own warning"
-        ));
+        );
     }
 
     #[test]

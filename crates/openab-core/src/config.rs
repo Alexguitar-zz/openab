@@ -2770,6 +2770,7 @@ allowed_users = ["uuid-a", "uuid-b"]
             }),
             pre_boot: None,
             pre_shutdown: None,
+            admission_suppressed: None,
         };
         assert!(!h2.any_configured());
     }
@@ -2791,6 +2792,7 @@ allowed_users = ["uuid-a", "uuid-b"]
             pre_seed: None,
             pre_boot: Some(sample_hook()),
             pre_shutdown: None,
+            admission_suppressed: None,
         };
         assert!(h.any_configured());
     }
@@ -2808,6 +2810,7 @@ allowed_users = ["uuid-a", "uuid-b"]
             pre_seed: None,
             pre_boot: Some(sample_hook()),
             pre_shutdown: None,
+            admission_suppressed: None,
         };
         assert!(h.ensure_platform_supported().is_ok());
     }
