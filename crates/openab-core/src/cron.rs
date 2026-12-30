@@ -251,10 +251,12 @@ fn should_create_cron_thread(job: &CronJobConfig) -> bool {
 }
 
 fn cron_sender_thread_id(channel: &ChannelRef) -> Option<String> {
-    channel
-        .thread_id
-        .clone()
-        .or_else(|| channel.parent_id.as_ref().map(|_| channel.channel_id.clone()))
+    channel.thread_id.clone().or_else(|| {
+        channel
+            .parent_id
+            .as_ref()
+            .map(|_| channel.channel_id.clone())
+    })
 }
 
 /// Validate all cronjob configs (fail-fast on bad cron expressions or timezones).
@@ -501,10 +503,10 @@ struct OverlapSkipState {
 type OverlapSkipMap = HashMap<CronJobKey, OverlapSkipState>;
 type SharedOverlapSkips = Arc<StdMutex<OverlapSkipMap>>;
 
-fn lock_overlap_skips(
-    skips: &SharedOverlapSkips,
-) -> std::sync::MutexGuard<'_, OverlapSkipMap> {
-    skips.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+fn lock_overlap_skips(skips: &SharedOverlapSkips) -> std::sync::MutexGuard<'_, OverlapSkipMap> {
+    skips
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Count consecutive overlap skips for one stable key. The first skip is an
@@ -566,9 +568,9 @@ fn admit_in_flight(
     running: &mut HashMap<CronJobKey, InFlightOwner>,
     job: &ParsedJob,
     job_index: usize,
-) -> Result<(), InFlightOwner> {
+) -> Result<(), Box<InFlightOwner>> {
     if let Some(owner) = running.get(&job.key) {
-        return Err(owner.clone());
+        return Err(Box::new(owner.clone()));
     }
     running.insert(job.key.clone(), InFlightOwner::new(job, job_index));
     Ok(())
@@ -1017,8 +1019,7 @@ async fn fire_cronjob(
                 DisableOnSuccessResult::NotAchieved(reason) => {
                     info!(
                         id = job.id.as_deref().unwrap_or(""),
-                        reason,
-                        "disable_on_success not achieved, firing cronjob normally"
+                        reason, "disable_on_success not achieved, firing cronjob normally"
                     );
                 }
             }
@@ -1033,11 +1034,9 @@ async fn fire_cronjob(
         origin_event_id: None,
     };
 
-    let trigger_text = cron_trigger_message(&job.sender_name, &job.message, adapter.message_limit());
-    let trigger_msg = match adapter
-        .send_message(&thread_channel, &trigger_text)
-        .await
-    {
+    let trigger_text =
+        cron_trigger_message(&job.sender_name, &job.message, adapter.message_limit());
+    let trigger_msg = match adapter.send_message(&thread_channel, &trigger_text).await {
         Ok(msg) => msg,
         Err(e) => {
             error!(channel = %job.channel, error = %e, "failed to send cron message");
@@ -1093,7 +1092,7 @@ async fn fire_cronjob(
         thread_id: cron_sender_thread_id(&reply_channel),
         is_bot: true,
         timestamp: Some(Utc::now().to_rfc3339()),
-        message_id: None, // cron jobs don't originate from a message
+        message_id: None,  // cron jobs don't originate from a message
         receiver_id: None, // cron jobs are self-triggered, no external receiver
     };
     let sender_json = match serde_json::to_string(&sender) {
@@ -2246,7 +2245,9 @@ message = "a"
         let usercron = Path::new("/tmp/cronjob.toml");
         let mut job = test_cron_job();
         job.id = Some("xtalk-doorbell-test".into());
-        let key = parse_job_list(&[job], "test", Some(usercron))[0].key.clone();
+        let key = parse_job_list(&[job], "test", Some(usercron))[0]
+            .key
+            .clone();
         let mut skips = OverlapSkipMap::new();
 
         assert_eq!(record_overlap_skip(&mut skips, &key), None);
@@ -2713,10 +2714,7 @@ message = "second"
             origin_event_id: None,
         };
 
-        assert_eq!(
-            cron_sender_thread_id(&channel).as_deref(),
-            Some("thread-1")
-        );
+        assert_eq!(cron_sender_thread_id(&channel).as_deref(), Some("thread-1"));
     }
 
     #[test]
@@ -2729,7 +2727,10 @@ message = "second"
             origin_event_id: None,
         };
 
-        assert_eq!(cron_sender_thread_id(&channel).as_deref(), Some("thread-456"));
+        assert_eq!(
+            cron_sender_thread_id(&channel).as_deref(),
+            Some("thread-456")
+        );
     }
 
     // --- validate_cronjobs tests ---
