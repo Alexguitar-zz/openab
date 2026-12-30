@@ -899,8 +899,12 @@ mod tests {
             guard.classify_batch("t1", &[bot_event(evidence)], 1001),
             TurnAction::Continue
         );
-        assert!(matches!(
+        assert_eq!(
             guard.classify_batch("t1", &[bot_event(evidence)], 1002),
+            TurnAction::Continue
+        );
+        assert!(matches!(
+            guard.classify_batch("t1", &[bot_event(evidence)], 1003),
             TurnAction::WarnAndStop {
                 severity: TurnSeverity::Soft,
                 turns: 2,
