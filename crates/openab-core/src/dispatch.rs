@@ -666,17 +666,17 @@ async fn consumer_loop(
             let action = decision.action.clone();
             if !matches!(action, TurnAction::Continue) {
                 if let Some(hook) = &admission_suppressed_hook {
-                    let payload = admission_suppression_payload(
-                        &thread_key,
-                        &session_key,
-                        &thread_channel,
-                        &action,
-                        decision.suppression_cause,
-                        decision.retry_after_secs,
-                        &batch,
+                    let payload = admission_suppression_payload(AdmissionSuppressionPayloadInput {
+                        thread_key: &thread_key,
+                        session_key: &session_key,
+                        thread_channel: &thread_channel,
+                        action: &action,
+                        suppression_cause: decision.suppression_cause,
+                        retry_after_secs: decision.retry_after_secs,
+                        batch: &batch,
                         bot_present,
                         now_unix,
-                    );
+                    });
                     match serde_json::to_vec(&payload) {
                         Ok(bytes) => {
                             if let Err(e) = crate::hooks::run_hook_with_input_strict(
@@ -811,17 +811,30 @@ fn admission_event_from_buffered(msg: &BufferedMessage) -> AdmissionEvent {
 /// of the prompt evidence and are preserved. Raw sender context is retained
 /// for forensic/schema-forward compatibility, while common fields are also
 /// denormalised for simple shell/Python recovery bridges.
-fn admission_suppression_payload(
-    thread_key: &str,
-    session_key: &str,
-    thread_channel: &ChannelRef,
-    action: &TurnAction,
+struct AdmissionSuppressionPayloadInput<'a> {
+    thread_key: &'a str,
+    session_key: &'a str,
+    thread_channel: &'a ChannelRef,
+    action: &'a TurnAction,
     suppression_cause: Option<AdmissionSuppressionCause>,
     retry_after_secs: Option<u64>,
-    batch: &[BufferedMessage],
+    batch: &'a [BufferedMessage],
     bot_present: bool,
     now_unix: u64,
-) -> serde_json::Value {
+}
+
+fn admission_suppression_payload(input: AdmissionSuppressionPayloadInput<'_>) -> serde_json::Value {
+    let AdmissionSuppressionPayloadInput {
+        thread_key,
+        session_key,
+        thread_channel,
+        action,
+        suppression_cause,
+        retry_after_secs,
+        batch,
+        bot_present,
+        now_unix,
+    } = input;
     let (kind, severity, turns, user_message) = match action {
         TurnAction::Continue => ("continue", None, None, None),
         TurnAction::SilentStop => ("silent_stop", None, None, None),
@@ -2236,21 +2249,21 @@ mod tests {
             parent_id: Some("parent-1".into()),
             origin_event_id: None,
         };
-        let payload = admission_suppression_payload(
-            "discord:thread-1",
-            "discord:thread-1",
-            &channel,
-            &TurnAction::WarnAndStop {
+        let payload = admission_suppression_payload(AdmissionSuppressionPayloadInput {
+            thread_key: "discord:thread-1",
+            session_key: "discord:thread-1",
+            thread_channel: &channel,
+            action: &TurnAction::WarnAndStop {
                 severity: TurnSeverity::Soft,
                 turns: 2,
                 user_message: "warning".into(),
             },
-            Some(AdmissionSuppressionCause::NoProgress),
-            None,
-            &[msg],
-            true,
-            1_700_000_000,
-        );
+            suppression_cause: Some(AdmissionSuppressionCause::NoProgress),
+            retry_after_secs: None,
+            batch: &[msg],
+            bot_present: true,
+            now_unix: 1_700_000_000,
+        });
 
         assert_eq!(payload["schema"], "openab.admission_suppressed.v1");
         assert_eq!(payload["platform"], "discord");
