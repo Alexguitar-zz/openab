@@ -282,6 +282,9 @@ error_hold_ms = 2500
 # [cron]
 # usercron_enabled = true                      # enable hot-reload (default: false)
 # usercron_path = "cronjob.toml"               # relative to $HOME/.openab/, or absolute
+# usercron_alert_platform = "discord"          # optional fixed health-alert platform
+# usercron_alert_channel = "123456789012345678" # required when alert routing is used
+# usercron_alert_thread_id = "234567890123456789" # optional alert thread
 
 # [[cron.jobs]]
 # enabled = true                               # optional, default: true

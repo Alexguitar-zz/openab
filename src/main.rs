@@ -918,6 +918,8 @@ async fn main() -> anyhow::Result<()> {
         configured_platforms.push("lineworks");
     }
     cron::validate_cronjobs(&cfg.cron.jobs, &configured_platforms)?;
+    let usercron_alert_target =
+        cron::validate_usercron_alert_config(&cfg.cron, &configured_platforms)?;
 
     // Spawn Slack adapter (background task)
     #[cfg(feature = "slack")]
@@ -1378,6 +1380,7 @@ async fn main() -> anyhow::Result<()> {
                 cron_platforms,
                 cron_router,
                 cron_adapters,
+                usercron_alert_target,
                 shutdown_rx,
             )
             .await;

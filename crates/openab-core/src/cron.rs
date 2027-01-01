@@ -1,7 +1,7 @@
 use crate::adapter::{AdapterRouter, ChannelRef, ChatAdapter, SenderContext};
-use crate::config::CronJobConfig;
+use crate::config::{CronConfig, CronJobConfig};
 use crate::format;
-use chrono::{Timelike, Utc};
+use chrono::{DateTime, Timelike, Utc};
 use chrono_tz::Tz;
 use cron::Schedule;
 use sha2::{Digest, Sha256};
@@ -310,23 +310,30 @@ struct UsercronFile {
     jobs: Vec<CronJobConfig>,
 }
 
-/// Load and validate cronjobs from an external TOML file.
-/// Returns an empty vec if the file doesn't exist.
-/// Logs and skips individual invalid entries rather than failing entirely.
-pub fn load_usercron_file(path: &Path, configured_platforms: &[&str]) -> Vec<CronJobConfig> {
+#[derive(Debug)]
+enum UsercronLoadOutcome {
+    Valid(Vec<CronJobConfig>),
+    Missing,
+    ReadError(String),
+    Invalid(String),
+}
+
+/// Load and validate cronjobs from an external TOML file, preserving whether
+/// an empty result means an intentional empty file or an unloadable file.
+fn load_usercron_file_outcome(path: &Path, configured_platforms: &[&str]) -> UsercronLoadOutcome {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return vec![],
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return UsercronLoadOutcome::Missing,
         Err(e) => {
             warn!(path = %path.display(), error = %e, "failed to read usercron file");
-            return vec![];
+            return UsercronLoadOutcome::ReadError(e.to_string());
         }
     };
     let parsed: UsercronFile = match toml::from_str(&content) {
         Ok(f) => f,
         Err(e) => {
             warn!(path = %path.display(), error = %e, "failed to parse usercron file, skipping all entries");
-            return vec![];
+            return UsercronLoadOutcome::Invalid(e.to_string());
         }
     };
     // Validate each entry individually — keep valid ones, skip bad ones.
@@ -339,7 +346,7 @@ pub fn load_usercron_file(path: &Path, configured_platforms: &[&str]) -> Vec<Cro
     // entry — the cross-job write this guard exists to prevent. Do not move this
     // check below the validations.
     let mut seen_ids: HashSet<String> = HashSet::new();
-    parsed.jobs.into_iter().enumerate().filter(move |(i, job)| {
+    let validated = parsed.jobs.into_iter().enumerate().filter(move |(i, job)| {
         if let Some(id) = non_empty_opt(job.id.as_deref()) {
             if !seen_ids.insert(id.to_owned()) {
                 warn!(index = i, id, "usercron: duplicate id (compared after trimming), skipping");
@@ -377,12 +384,415 @@ pub fn load_usercron_file(path: &Path, configured_platforms: &[&str]) -> Vec<Cro
             }
         }
         true
-    }).map(|(_, job)| job).collect()
+    }).map(|(_, job)| job).collect();
+    UsercronLoadOutcome::Valid(validated)
+}
+
+/// Load and validate cronjobs from an external TOML file.
+/// Returns an empty vec if the file doesn't exist or cannot be loaded.
+/// Logs and skips individual invalid entries rather than failing entirely.
+pub fn load_usercron_file(path: &Path, configured_platforms: &[&str]) -> Vec<CronJobConfig> {
+    match load_usercron_file_outcome(path, configured_platforms) {
+        UsercronLoadOutcome::Valid(jobs) => jobs,
+        UsercronLoadOutcome::Missing
+        | UsercronLoadOutcome::ReadError(_)
+        | UsercronLoadOutcome::Invalid(_) => vec![],
+    }
 }
 
 /// Get file mtime, returns None if file doesn't exist or metadata fails.
 fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+/// Fixed, operator-owned destination for usercron health alerts. This route is
+/// deliberately independent of the hot-reloadable usercron file.
+#[derive(Clone, Debug)]
+pub struct UsercronAlertTarget {
+    pub platform: String,
+    pub channel: String,
+    pub thread_id: Option<String>,
+}
+
+impl UsercronAlertTarget {
+    fn channel_ref(&self) -> ChannelRef {
+        ChannelRef {
+            platform: self.platform.clone(),
+            channel_id: self.channel.clone(),
+            thread_id: self.thread_id.clone(),
+            parent_id: None,
+            origin_event_id: None,
+        }
+    }
+}
+
+/// Validate optional usercron health alert routing. All fields unset preserves
+/// the previous log-only behavior; a partially configured route is a config error.
+pub fn validate_usercron_alert_config(
+    cfg: &CronConfig,
+    configured_platforms: &[&str],
+) -> anyhow::Result<Option<UsercronAlertTarget>> {
+    let platform = non_empty_opt(cfg.usercron_alert_platform.as_deref()).map(str::to_owned);
+    let channel = non_empty_opt(cfg.usercron_alert_channel.as_deref()).map(str::to_owned);
+    let thread_id = non_empty_opt(cfg.usercron_alert_thread_id.as_deref()).map(str::to_owned);
+
+    if platform.is_none() && channel.is_none() && thread_id.is_none() {
+        return Ok(None);
+    }
+    let platform = platform.ok_or_else(|| {
+        anyhow::anyhow!(
+            "cron.usercron_alert_platform is required when usercron alert routing is configured"
+        )
+    })?;
+    let channel = channel.ok_or_else(|| {
+        anyhow::anyhow!(
+            "cron.usercron_alert_channel is required when usercron alert routing is configured"
+        )
+    })?;
+    if !VALID_PLATFORMS.contains(&platform.as_str()) {
+        anyhow::bail!(
+            "cron.usercron_alert_platform {:?} is unknown (expected one of: {VALID_PLATFORMS:?})",
+            platform
+        );
+    }
+    if !configured_platforms.contains(&platform.as_str()) {
+        anyhow::bail!(
+            "cron.usercron_alert_platform {:?} is not configured — add [{}] to config.toml",
+            platform,
+            platform
+        );
+    }
+    Ok(Some(UsercronAlertTarget {
+        platform,
+        channel,
+        thread_id,
+    }))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UsercronAlertKind {
+    Failure,
+    Recovery,
+}
+
+#[derive(Debug)]
+struct UsercronIncidentState {
+    id: u64,
+    since: DateTime<Utc>,
+    latest_error: String,
+    lkg_count: usize,
+    failure_alerted: bool,
+    failure_alert_in_progress: bool,
+}
+
+#[derive(Debug)]
+struct UsercronRecoveryNotice {
+    id: u64,
+    incident_since: DateTime<Utc>,
+    recovered_at: DateTime<Utc>,
+    recovered_count: usize,
+    lkg_count: usize,
+    alert_in_progress: bool,
+}
+
+#[derive(Debug, Default)]
+struct UsercronHealthState {
+    incident: Option<UsercronIncidentState>,
+    pending_recovery: Option<UsercronRecoveryNotice>,
+    next_id: u64,
+}
+
+type SharedUsercronHealth = Arc<StdMutex<UsercronHealthState>>;
+
+fn lock_usercron_health(
+    health: &SharedUsercronHealth,
+) -> std::sync::MutexGuard<'_, UsercronHealthState> {
+    health
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn note_usercron_failure(health: &SharedUsercronHealth, error: &str, lkg_count: usize) {
+    let mut state = lock_usercron_health(health);
+    state.pending_recovery = None;
+    if let Some(incident) = state.incident.as_mut() {
+        incident.latest_error = error.to_string();
+        incident.lkg_count = lkg_count;
+    } else {
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        state.incident = Some(UsercronIncidentState {
+            id,
+            since: Utc::now(),
+            latest_error: error.to_string(),
+            lkg_count,
+            failure_alerted: false,
+            failure_alert_in_progress: false,
+        });
+    }
+}
+
+fn note_usercron_valid(health: &SharedUsercronHealth, recovered_count: usize) -> bool {
+    let mut state = lock_usercron_health(health);
+    if let Some(incident) = state.incident.take() {
+        state.next_id = state.next_id.wrapping_add(1);
+        let id = state.next_id;
+        state.pending_recovery = Some(UsercronRecoveryNotice {
+            id,
+            incident_since: incident.since,
+            recovered_at: Utc::now(),
+            recovered_count,
+            lkg_count: incident.lkg_count,
+            alert_in_progress: false,
+        });
+        true
+    } else {
+        false
+    }
+}
+
+fn note_usercron_missing(health: &SharedUsercronHealth) {
+    let mut state = lock_usercron_health(health);
+    state.incident = None;
+    state.pending_recovery = None;
+}
+
+fn compact_usercron_error(error: &str) -> String {
+    let one_line = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_ERROR_CHARS: usize = 420;
+    if one_line.chars().count() > MAX_ERROR_CHARS {
+        let mut truncated: String = one_line.chars().take(MAX_ERROR_CHARS).collect();
+        truncated.push_str("...");
+        truncated
+    } else {
+        one_line
+    }
+}
+
+fn usercron_failure_alert_message(path: &Path, incident: &UsercronIncidentState) -> String {
+    let lkg_line = if incident.lkg_count == 0 {
+        "No last-known-good usercron jobs are available; active usercron job count is 0."
+            .to_string()
+    } else {
+        format!(
+            "Keeping {} last-known-good usercron jobs active.",
+            incident.lkg_count
+        )
+    };
+    format!(
+        "CRITICAL usercron parse failure: `{}` is invalid or unloadable.
+{}
+Scheduler writebacks may fail until the file is fixed.
+Incident started: `{}`
+Error: `{}`",
+        path.display(),
+        lkg_line,
+        incident.since.to_rfc3339(),
+        compact_usercron_error(&incident.latest_error)
+    )
+}
+
+fn usercron_recovery_alert_message(path: &Path, notice: &UsercronRecoveryNotice) -> String {
+    let duration_secs = notice
+        .recovered_at
+        .signed_duration_since(notice.incident_since)
+        .num_seconds()
+        .max(0);
+    format!(
+        "RESOLVED usercron parse recovered: `{}` is valid again.
+Reloaded {} usercron jobs. Incident duration: {} seconds. Last-known-good count during incident: {}.",
+        path.display(),
+        notice.recovered_count,
+        duration_secs,
+        notice.lkg_count
+    )
+}
+
+struct UsercronAlertDue {
+    kind: UsercronAlertKind,
+    id: u64,
+    text: String,
+}
+
+fn take_usercron_alert_due(health: &SharedUsercronHealth, path: &Path) -> Option<UsercronAlertDue> {
+    let mut state = lock_usercron_health(health);
+    if let Some(incident) = state.incident.as_mut() {
+        if !incident.failure_alerted && !incident.failure_alert_in_progress {
+            incident.failure_alert_in_progress = true;
+            return Some(UsercronAlertDue {
+                kind: UsercronAlertKind::Failure,
+                id: incident.id,
+                text: usercron_failure_alert_message(path, incident),
+            });
+        }
+    }
+    if let Some(recovery) = state.pending_recovery.as_mut() {
+        if !recovery.alert_in_progress {
+            recovery.alert_in_progress = true;
+            return Some(UsercronAlertDue {
+                kind: UsercronAlertKind::Recovery,
+                id: recovery.id,
+                text: usercron_recovery_alert_message(path, recovery),
+            });
+        }
+    }
+    None
+}
+
+fn finish_usercron_alert(
+    health: &SharedUsercronHealth,
+    kind: UsercronAlertKind,
+    id: u64,
+    succeeded: bool,
+) {
+    let mut state = lock_usercron_health(health);
+    match kind {
+        UsercronAlertKind::Failure => {
+            if let Some(incident) = state.incident.as_mut() {
+                if incident.id == id {
+                    incident.failure_alert_in_progress = false;
+                    if succeeded {
+                        incident.failure_alerted = true;
+                    }
+                }
+            }
+        }
+        UsercronAlertKind::Recovery => {
+            let matches = state
+                .pending_recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.id == id);
+            if matches {
+                if succeeded {
+                    state.pending_recovery = None;
+                } else if let Some(recovery) = state.pending_recovery.as_mut() {
+                    recovery.alert_in_progress = false;
+                }
+            }
+        }
+    }
+}
+
+fn has_pending_usercron_alert(health: &SharedUsercronHealth) -> bool {
+    let state = lock_usercron_health(health);
+    state
+        .incident
+        .as_ref()
+        .is_some_and(|incident| !incident.failure_alerted && !incident.failure_alert_in_progress)
+        || state
+            .pending_recovery
+            .as_ref()
+            .is_some_and(|recovery| !recovery.alert_in_progress)
+}
+
+fn spawn_due_usercron_health_alert(
+    tasks: &mut tokio::task::JoinSet<()>,
+    adapters: &HashMap<String, Arc<dyn ChatAdapter>>,
+    target: Option<&UsercronAlertTarget>,
+    health: &SharedUsercronHealth,
+    path: &Path,
+) {
+    let Some(target) = target else {
+        return;
+    };
+    let Some(adapter) = adapters.get(&target.platform).cloned() else {
+        if has_pending_usercron_alert(health) {
+            error!(
+                platform = %target.platform,
+                "cannot post usercron health alert: platform adapter missing"
+            );
+        }
+        return;
+    };
+    let Some(due) = take_usercron_alert_due(health, path) else {
+        return;
+    };
+    let channel = target.channel_ref();
+    let health = health.clone();
+    tasks.spawn(async move {
+        let send_result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            adapter.send_message(&channel, &due.text),
+        )
+        .await;
+        let succeeded = match send_result {
+            Ok(Ok(_)) => true,
+            Ok(Err(e)) => {
+                error!(error = %e, "failed to post usercron health alert");
+                false
+            }
+            Err(_) => {
+                error!("timed out posting usercron health alert");
+                false
+            }
+        };
+        finish_usercron_alert(&health, due.kind, due.id, succeeded);
+    });
+}
+
+#[derive(Debug)]
+enum UsercronApplyResult {
+    Replaced {
+        raw_count: usize,
+        parsed_count: usize,
+        recovered: bool,
+    },
+    ClearedMissing,
+    PreservedInvalid {
+        error: String,
+        lkg_count: usize,
+    },
+    PreservedReadError {
+        error: String,
+        lkg_count: usize,
+    },
+}
+
+fn apply_usercron_load_outcome(
+    outcome: UsercronLoadOutcome,
+    path: &Path,
+    current_jobs: &mut Vec<ParsedJob>,
+    health: &SharedUsercronHealth,
+) -> UsercronApplyResult {
+    match outcome {
+        UsercronLoadOutcome::Valid(configs) => {
+            let raw_count = configs.len();
+            let parsed = parse_job_list(&configs, "cronjob.toml", Some(path));
+            let parsed_count = parsed.len();
+            *current_jobs = parsed;
+            let recovered = note_usercron_valid(health, parsed_count);
+            UsercronApplyResult::Replaced {
+                raw_count,
+                parsed_count,
+                recovered,
+            }
+        }
+        UsercronLoadOutcome::Missing => {
+            current_jobs.clear();
+            note_usercron_missing(health);
+            UsercronApplyResult::ClearedMissing
+        }
+        UsercronLoadOutcome::Invalid(error) => {
+            let lkg_count = current_jobs.len();
+            note_usercron_failure(health, &error, lkg_count);
+            UsercronApplyResult::PreservedInvalid { error, lkg_count }
+        }
+        UsercronLoadOutcome::ReadError(error) => {
+            let lkg_count = current_jobs.len();
+            note_usercron_failure(health, &error, lkg_count);
+            UsercronApplyResult::PreservedReadError { error, lkg_count }
+        }
+    }
+}
+
+fn reload_usercron_jobs(
+    path: &Path,
+    configured_platforms: &[&str],
+    current_jobs: &mut Vec<ParsedJob>,
+    health: &SharedUsercronHealth,
+) -> UsercronApplyResult {
+    let outcome = load_usercron_file_outcome(path, configured_platforms);
+    apply_usercron_load_outcome(outcome, path, current_jobs, health)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -672,6 +1082,7 @@ pub async fn run_scheduler(
     configured_platforms: Vec<String>,
     router: Arc<AdapterRouter>,
     adapters: HashMap<String, Arc<dyn ChatAdapter>>,
+    usercron_alert_target: Option<UsercronAlertTarget>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let platform_refs: Vec<&str> = configured_platforms.iter().map(|s| s.as_str()).collect();
@@ -679,16 +1090,31 @@ pub async fn run_scheduler(
     // Parse baseline jobs from config.toml
     let baseline_jobs = parse_job_list(&cronjobs, "config.toml", None);
 
-    // Load initial usercron jobs
-    let mut usercron_jobs = if let Some(ref path) = usercron_path {
-        let configs = load_usercron_file(path, &platform_refs);
-        if !configs.is_empty() {
-            info!(count = configs.len(), path = %path.display(), "loaded usercron jobs");
+    let usercron_health: SharedUsercronHealth =
+        Arc::new(StdMutex::new(UsercronHealthState::default()));
+
+    // Load initial usercron jobs. Unloadable files do not erase a later
+    // last-known-good set; at startup they simply mean there is no LKG yet.
+    let mut usercron_jobs = Vec::new();
+    if let Some(ref path) = usercron_path {
+        match reload_usercron_jobs(path, &platform_refs, &mut usercron_jobs, &usercron_health) {
+            UsercronApplyResult::Replaced {
+                raw_count,
+                parsed_count,
+                ..
+            } if raw_count > 0 => {
+                info!(count = raw_count, parsed = parsed_count, path = %path.display(), "loaded usercron jobs");
+            }
+            UsercronApplyResult::ClearedMissing => {}
+            UsercronApplyResult::PreservedInvalid { error, .. } => {
+                error!(path = %path.display(), error = %error, "initial usercron file is invalid; no last-known-good jobs available");
+            }
+            UsercronApplyResult::PreservedReadError { error, .. } => {
+                error!(path = %path.display(), error = %error, "initial usercron file is unreadable; no last-known-good jobs available");
+            }
+            _ => {}
         }
-        parse_job_list(&configs, "cronjob.toml", Some(path.as_path()))
-    } else {
-        vec![]
-    };
+    }
     let mut last_usercron_mtime: Option<SystemTime> = usercron_path.as_deref().and_then(file_mtime);
 
     if baseline_jobs.is_empty() && usercron_jobs.is_empty() {
@@ -715,6 +1141,19 @@ pub async fn run_scheduler(
     // Serialize usercron read-modify-write updates so concurrent jobs do not
     // overwrite each other's enabled/thread_id changes.
     let usercron_write_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
+    let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+
+    // Startup parse/read failures should alert immediately rather than waiting
+    // for the first minute boundary. Failed sends remain pending and retry.
+    if let Some(ref path) = usercron_path {
+        spawn_due_usercron_health_alert(
+            &mut tasks,
+            &adapters,
+            usercron_alert_target.as_ref(),
+            &usercron_health,
+            path,
+        );
+    }
 
     // Align to next minute boundary
     let now = Utc::now();
@@ -731,8 +1170,6 @@ pub async fn run_scheduler(
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
-
     loop {
         tokio::select! {
             _ = ticker.tick() => {
@@ -740,14 +1177,54 @@ pub async fn run_scheduler(
                 if let Some(ref path) = usercron_path {
                     let current_mtime = file_mtime(path);
                     if current_mtime != last_usercron_mtime {
-                        let configs = load_usercron_file(path, &platform_refs);
-                        info!(count = configs.len(), path = %path.display(), "usercron file changed, reloading");
-                        // Hot reload may compress or reorder the usercron array; overlap
-                        // state therefore uses stable job keys rather than array positions.
-                        usercron_jobs =
-                            parse_job_list(&configs, "cronjob.toml", Some(path.as_path()));
+                        match reload_usercron_jobs(
+                            path,
+                            &platform_refs,
+                            &mut usercron_jobs,
+                            &usercron_health,
+                        ) {
+                            UsercronApplyResult::Replaced {
+                                raw_count,
+                                parsed_count,
+                                recovered,
+                            } => {
+                                info!(
+                                    count = raw_count,
+                                    parsed = parsed_count,
+                                    recovered,
+                                    path = %path.display(),
+                                    "usercron file changed, reloading"
+                                );
+                            }
+                            UsercronApplyResult::ClearedMissing => {
+                                info!(path = %path.display(), "usercron file missing, clearing dynamic jobs");
+                            }
+                            UsercronApplyResult::PreservedInvalid { error, lkg_count } => {
+                                error!(
+                                    path = %path.display(),
+                                    error = %error,
+                                    lkg_count,
+                                    "usercron reload failed; preserving last-known-good jobs"
+                                );
+                            }
+                            UsercronApplyResult::PreservedReadError { error, lkg_count } => {
+                                error!(
+                                    path = %path.display(),
+                                    error = %error,
+                                    lkg_count,
+                                    "usercron read failed; preserving last-known-good jobs"
+                                );
+                            }
+                        }
                         last_usercron_mtime = current_mtime;
                     }
+                    spawn_due_usercron_health_alert(
+                        &mut tasks,
+                        &adapters,
+                        usercron_alert_target.as_ref(),
+                        &usercron_health,
+                        path,
+                    );
                 }
 
                 // Evaluate all jobs: baseline first, then usercron
@@ -2951,5 +3428,605 @@ command = "echo"
         std::fs::write(&path, "").unwrap();
         let jobs = load_usercron_file(&path, &["discord"]);
         assert!(jobs.is_empty());
+    }
+
+    fn write_valid_usercron(path: &Path, id: &str, message: &str) {
+        std::fs::write(
+            path,
+            format!(
+                r#"[[jobs]]
+id = "{id}"
+schedule = "* * * * *"
+channel = "123"
+message = "{message}"
+"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn test_usercron_health() -> SharedUsercronHealth {
+        Arc::new(StdMutex::new(UsercronHealthState::default()))
+    }
+
+    struct RecordingUsercronAlertAdapter {
+        sent: StdMutex<Vec<(ChannelRef, String)>>,
+        failures_remaining: StdMutex<usize>,
+    }
+
+    impl RecordingUsercronAlertAdapter {
+        fn new(failures_remaining: usize) -> Arc<Self> {
+            Arc::new(Self {
+                sent: StdMutex::new(Vec::new()),
+                failures_remaining: StdMutex::new(failures_remaining),
+            })
+        }
+
+        fn sent(&self) -> Vec<(ChannelRef, String)> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ChatAdapter for RecordingUsercronAlertAdapter {
+        fn platform(&self) -> &'static str {
+            "discord"
+        }
+
+        fn message_limit(&self) -> usize {
+            2000
+        }
+
+        async fn send_message(
+            &self,
+            channel: &ChannelRef,
+            content: &str,
+        ) -> anyhow::Result<crate::adapter::MessageRef> {
+            {
+                let mut failures = self.failures_remaining.lock().unwrap();
+                if *failures > 0 {
+                    *failures -= 1;
+                    return Err(anyhow::anyhow!("injected usercron alert failure"));
+                }
+            }
+            self.sent
+                .lock()
+                .unwrap()
+                .push((channel.clone(), content.to_string()));
+            Ok(crate::adapter::MessageRef {
+                channel: channel.clone(),
+                message_id: "usercron-alert-test".into(),
+            })
+        }
+
+        async fn create_thread(
+            &self,
+            _channel: &ChannelRef,
+            _trigger_msg: &crate::adapter::MessageRef,
+            _title: &str,
+        ) -> anyhow::Result<ChannelRef> {
+            Err(anyhow::anyhow!("not used by this test"))
+        }
+
+        async fn add_reaction(
+            &self,
+            _msg: &crate::adapter::MessageRef,
+            _emoji: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn remove_reaction(
+            &self,
+            _msg: &crate::adapter::MessageRef,
+            _emoji: &str,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn use_streaming(&self, _other_bot_present: bool) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn usercron_load_outcome_distinguishes_valid_empty_missing_and_invalid_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+
+        assert!(matches!(
+            load_usercron_file_outcome(&path, &["discord"]),
+            UsercronLoadOutcome::Missing
+        ));
+
+        std::fs::write(&path, "").unwrap();
+        match load_usercron_file_outcome(&path, &["discord"]) {
+            UsercronLoadOutcome::Valid(jobs) => assert!(jobs.is_empty()),
+            other => panic!("empty valid TOML must be Valid, got {other:?}"),
+        }
+
+        write_valid_usercron(&path, "valid-job", "hello");
+        match load_usercron_file_outcome(&path, &["discord"]) {
+            UsercronLoadOutcome::Valid(jobs) => {
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0].id.as_deref(), Some("valid-job"));
+            }
+            other => panic!("valid usercron must be Valid, got {other:?}"),
+        }
+
+        std::fs::write(&path, "not valid toml {{{").unwrap();
+        assert!(matches!(
+            load_usercron_file_outcome(&path, &["discord"]),
+            UsercronLoadOutcome::Invalid(_)
+        ));
+
+        std::fs::write(&path, "[[jobs]]\nschedule = 1\n").unwrap();
+        assert!(
+            matches!(
+                load_usercron_file_outcome(&path, &["discord"]),
+                UsercronLoadOutcome::Invalid(_)
+            ),
+            "schema/deserialization failure must be Invalid rather than an empty valid load"
+        );
+    }
+
+    #[test]
+    fn hot_reload_invalid_toml_preserves_last_known_good_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let health = test_usercron_health();
+        let mut current = Vec::new();
+
+        std::fs::write(
+            &path,
+            r#"[[jobs]]
+id = "lkg-job"
+schedule = "* * * * *"
+channel = "123"
+message = "before incident"
+
+[[jobs]]
+id = "lkg-job-2"
+schedule = "* * * * *"
+channel = "123"
+message = "second before incident"
+"#,
+        )
+        .unwrap();
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        assert!(matches!(
+            result,
+            UsercronApplyResult::Replaced {
+                raw_count: 2,
+                parsed_count: 2,
+                recovered: false,
+            }
+        ));
+        let lkg_keys: Vec<_> = current.iter().map(|job| job.key.clone()).collect();
+        assert_eq!(lkg_keys.len(), 2);
+
+        std::fs::write(&path, "not valid toml {{{").unwrap();
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        assert!(matches!(
+            result,
+            UsercronApplyResult::PreservedInvalid { lkg_count: 2, .. }
+        ));
+        assert_eq!(current.len(), 2);
+        assert_eq!(
+            current
+                .iter()
+                .map(|job| job.key.clone())
+                .collect::<Vec<_>>(),
+            lkg_keys
+        );
+        assert_eq!(current[0].config.id.as_deref(), Some("lkg-job"));
+        assert_eq!(current[1].config.id.as_deref(), Some("lkg-job-2"));
+        assert!(lock_usercron_health(&health).incident.is_some());
+    }
+
+    #[test]
+    fn hot_reload_valid_empty_toml_still_clears_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let health = test_usercron_health();
+        let mut current = Vec::new();
+
+        write_valid_usercron(&path, "temporary", "temporary");
+        reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        assert_eq!(current.len(), 1);
+
+        std::fs::write(&path, "").unwrap();
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        assert!(matches!(
+            result,
+            UsercronApplyResult::Replaced {
+                raw_count: 0,
+                parsed_count: 0,
+                recovered: false,
+            }
+        ));
+        assert!(current.is_empty());
+        assert!(lock_usercron_health(&health).incident.is_none());
+    }
+
+    #[test]
+    fn hot_reload_bad_then_good_replaces_with_new_good_jobs_once_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let health = test_usercron_health();
+        let mut current = Vec::new();
+
+        write_valid_usercron(&path, "old-lkg", "old");
+        reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        std::fs::write(&path, "not valid toml {{{").unwrap();
+        reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        assert_eq!(current[0].config.id.as_deref(), Some("old-lkg"));
+
+        write_valid_usercron(&path, "new-good", "new");
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        assert!(matches!(
+            result,
+            UsercronApplyResult::Replaced {
+                raw_count: 1,
+                parsed_count: 1,
+                recovered: true,
+            }
+        ));
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].config.id.as_deref(), Some("new-good"));
+        assert!(lock_usercron_health(&health).incident.is_none());
+        assert!(lock_usercron_health(&health).pending_recovery.is_some());
+    }
+
+    #[test]
+    fn initial_invalid_usercron_has_no_lkg_but_creates_incident() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let health = test_usercron_health();
+        let mut current = Vec::new();
+        std::fs::write(&path, "not valid toml {{{").unwrap();
+
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        assert!(matches!(
+            result,
+            UsercronApplyResult::PreservedInvalid { lkg_count: 0, .. }
+        ));
+        assert!(current.is_empty());
+        let state = lock_usercron_health(&health);
+        let incident = state.incident.as_ref().unwrap();
+        assert_eq!(incident.lkg_count, 0);
+        assert!(!incident.failure_alerted);
+        drop(state);
+        let due = take_usercron_alert_due(&health, Path::new("/tmp/cronjob.toml")).unwrap();
+        assert!(due.text.contains("No last-known-good"));
+    }
+
+    #[test]
+    fn missing_usercron_keeps_documented_delete_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let health = test_usercron_health();
+        let mut current = Vec::new();
+
+        write_valid_usercron(&path, "delete-me", "delete me");
+        reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        assert_eq!(current.len(), 1);
+        std::fs::remove_file(&path).unwrap();
+
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        assert!(matches!(result, UsercronApplyResult::ClearedMissing));
+        assert!(current.is_empty());
+        assert!(lock_usercron_health(&health).incident.is_none());
+    }
+
+    #[test]
+    fn stable_key_inflight_survives_invalid_hot_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let health = test_usercron_health();
+        let mut current = Vec::new();
+
+        write_valid_usercron(&path, "stable-job", "stable");
+        reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        let key = current[0].key.clone();
+        let mut in_flight = HashMap::new();
+        admit_in_flight(&mut in_flight, &current[0], 0).unwrap();
+
+        std::fs::write(&path, "not valid toml {{{").unwrap();
+        reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+
+        assert_eq!(current[0].key, key);
+        let owner = admit_in_flight(&mut in_flight, &current[0], 0).unwrap_err();
+        assert_eq!(owner.job_key, key.to_string());
+        assert_eq!(owner.job_id.as_deref(), Some("stable-job"));
+    }
+
+    #[test]
+    fn usercron_stale_failure_alert_completion_does_not_suppress_new_incident() {
+        let health = test_usercron_health();
+        let path = Path::new("/tmp/cronjob.toml");
+
+        note_usercron_failure(&health, "first broken", 1);
+        let stale_failure = take_usercron_alert_due(&health, path).unwrap();
+        assert_eq!(stale_failure.kind, UsercronAlertKind::Failure);
+
+        assert!(note_usercron_valid(&health, 1));
+        note_usercron_failure(&health, "new broken", 2);
+        let new_incident_id = lock_usercron_health(&health).incident.as_ref().unwrap().id;
+        assert_ne!(stale_failure.id, new_incident_id);
+
+        finish_usercron_alert(&health, UsercronAlertKind::Failure, stale_failure.id, true);
+        {
+            let state = lock_usercron_health(&health);
+            let incident = state.incident.as_ref().unwrap();
+            assert!(!incident.failure_alerted);
+            assert!(!incident.failure_alert_in_progress);
+        }
+
+        let new_failure = take_usercron_alert_due(&health, path).unwrap();
+        assert_eq!(new_failure.kind, UsercronAlertKind::Failure);
+        assert_eq!(new_failure.id, new_incident_id);
+        assert!(new_failure.text.contains("Keeping 2 last-known-good"));
+    }
+
+    #[test]
+    fn usercron_stale_recovery_completion_does_not_clear_new_recovery() {
+        let health = test_usercron_health();
+
+        note_usercron_failure(&health, "first broken", 1);
+        assert!(note_usercron_valid(&health, 1));
+        let stale_recovery =
+            take_usercron_alert_due(&health, Path::new("/tmp/cronjob.toml")).unwrap();
+        assert_eq!(stale_recovery.kind, UsercronAlertKind::Recovery);
+
+        note_usercron_failure(&health, "broken again", 1);
+        assert!(note_usercron_valid(&health, 2));
+        let new_recovery_id = lock_usercron_health(&health)
+            .pending_recovery
+            .as_ref()
+            .unwrap()
+            .id;
+        assert_ne!(stale_recovery.id, new_recovery_id);
+
+        finish_usercron_alert(
+            &health,
+            UsercronAlertKind::Recovery,
+            stale_recovery.id,
+            true,
+        );
+        {
+            let state = lock_usercron_health(&health);
+            let recovery = state.pending_recovery.as_ref().unwrap();
+            assert_eq!(recovery.id, new_recovery_id);
+            assert!(!recovery.alert_in_progress);
+        }
+
+        let new_recovery =
+            take_usercron_alert_due(&health, Path::new("/tmp/cronjob.toml")).unwrap();
+        assert_eq!(new_recovery.kind, UsercronAlertKind::Recovery);
+        assert_eq!(new_recovery.id, new_recovery_id);
+    }
+
+    #[test]
+    fn hot_reload_valid_shrinking_or_disabling_jobs_takes_effect() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let health = test_usercron_health();
+        let mut current = Vec::new();
+
+        std::fs::write(
+            &path,
+            r#"[[jobs]]
+id = "first"
+schedule = "* * * * *"
+channel = "123"
+message = "first"
+
+[[jobs]]
+id = "second"
+schedule = "* * * * *"
+channel = "123"
+message = "second"
+"#,
+        )
+        .unwrap();
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        assert!(matches!(
+            result,
+            UsercronApplyResult::Replaced {
+                raw_count: 2,
+                parsed_count: 2,
+                recovered: false,
+            }
+        ));
+        assert_eq!(current.len(), 2);
+
+        std::fs::write(
+            &path,
+            r#"[[jobs]]
+id = "first"
+enabled = false
+schedule = "* * * * *"
+channel = "123"
+message = "first"
+
+[[jobs]]
+id = "second"
+schedule = "* * * * *"
+channel = "123"
+message = "second"
+"#,
+        )
+        .unwrap();
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        assert!(matches!(
+            result,
+            UsercronApplyResult::Replaced {
+                raw_count: 2,
+                parsed_count: 1,
+                recovered: false,
+            }
+        ));
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].config.id.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn hot_reload_non_notfound_read_error_preserves_last_known_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cronjob.toml");
+        let health = test_usercron_health();
+        let mut current = Vec::new();
+
+        write_valid_usercron(&path, "read-error-lkg", "keep me");
+        reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        assert_eq!(current.len(), 1);
+        let key = current[0].key.clone();
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let result = reload_usercron_jobs(&path, &["discord"], &mut current, &health);
+        assert!(
+            matches!(
+                result,
+                UsercronApplyResult::PreservedReadError { lkg_count: 1, .. }
+            ),
+            "directory-shaped usercron path must surface as a read error, got {result:?}"
+        );
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].key, key);
+        assert!(lock_usercron_health(&health).incident.is_some());
+    }
+
+    #[test]
+    fn usercron_parse_alert_is_single_visible_alert_per_incident() {
+        let health = test_usercron_health();
+        let path = Path::new("/tmp/cronjob.toml");
+        note_usercron_failure(&health, "broken toml", 2);
+
+        let first = take_usercron_alert_due(&health, path).unwrap();
+        assert_eq!(first.kind, UsercronAlertKind::Failure);
+        assert!(first.text.contains("CRITICAL usercron parse failure"));
+        assert!(first.text.contains("Keeping 2 last-known-good"));
+        assert!(
+            take_usercron_alert_due(&health, path).is_none(),
+            "the in-flight alert must suppress duplicate posts"
+        );
+
+        finish_usercron_alert(&health, UsercronAlertKind::Failure, first.id, true);
+        note_usercron_failure(&health, "still broken", 2);
+        assert!(
+            take_usercron_alert_due(&health, path).is_none(),
+            "continued bad ticks must not repost the same incident"
+        );
+    }
+
+    #[test]
+    fn usercron_parse_alert_send_failure_retries_without_duplicate_visible_alert() {
+        let health = test_usercron_health();
+        let path = Path::new("/tmp/cronjob.toml");
+        note_usercron_failure(&health, "broken toml", 1);
+
+        let first = take_usercron_alert_due(&health, path).unwrap();
+        assert_eq!(first.kind, UsercronAlertKind::Failure);
+        finish_usercron_alert(&health, UsercronAlertKind::Failure, first.id, false);
+
+        let retry = take_usercron_alert_due(&health, path).unwrap();
+        assert_eq!(retry.kind, UsercronAlertKind::Failure);
+        finish_usercron_alert(&health, UsercronAlertKind::Failure, retry.id, true);
+        assert!(take_usercron_alert_due(&health, path).is_none());
+    }
+
+    #[test]
+    fn usercron_parse_recovery_notice_sent_once_after_valid_reload() {
+        let health = test_usercron_health();
+        let path = Path::new("/tmp/cronjob.toml");
+        note_usercron_failure(&health, "broken toml", 3);
+        let failure = take_usercron_alert_due(&health, path).unwrap();
+        finish_usercron_alert(&health, failure.kind, failure.id, true);
+
+        assert!(note_usercron_valid(&health, 4));
+        let recovery = take_usercron_alert_due(&health, path).unwrap();
+        assert_eq!(recovery.kind, UsercronAlertKind::Recovery);
+        assert!(recovery.text.contains("RESOLVED usercron parse recovered"));
+        assert!(recovery.text.contains("Reloaded 4 usercron jobs"));
+        assert!(take_usercron_alert_due(&health, path).is_none());
+
+        finish_usercron_alert(&health, UsercronAlertKind::Recovery, recovery.id, true);
+        assert!(take_usercron_alert_due(&health, path).is_none());
+        assert!(lock_usercron_health(&health).pending_recovery.is_none());
+    }
+
+    #[test]
+    fn usercron_recovery_notice_is_cancelled_if_file_goes_bad_again() {
+        let health = test_usercron_health();
+        let path = Path::new("/tmp/cronjob.toml");
+        note_usercron_failure(&health, "broken toml", 1);
+        assert!(note_usercron_valid(&health, 1));
+        note_usercron_failure(&health, "broken again", 1);
+
+        let due = take_usercron_alert_due(&health, path).unwrap();
+        assert_eq!(due.kind, UsercronAlertKind::Failure);
+        assert!(lock_usercron_health(&health).pending_recovery.is_none());
+    }
+
+    #[test]
+    fn validate_usercron_alert_config_defaults_absent_and_requires_complete_route() {
+        let cfg = CronConfig::default();
+        assert!(validate_usercron_alert_config(&cfg, &["discord"])
+            .unwrap()
+            .is_none());
+
+        let mut partial = CronConfig::default();
+        partial.usercron_alert_channel = Some("ops-channel".into());
+        assert!(validate_usercron_alert_config(&partial, &["discord"]).is_err());
+
+        let mut valid = CronConfig::default();
+        valid.usercron_alert_platform = Some(" discord ".into());
+        valid.usercron_alert_channel = Some(" ops-channel ".into());
+        valid.usercron_alert_thread_id = Some(" ops-thread ".into());
+        let target = validate_usercron_alert_config(&valid, &["discord"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.platform, "discord");
+        assert_eq!(target.channel, "ops-channel");
+        assert_eq!(target.thread_id.as_deref(), Some("ops-thread"));
+
+        let mut unconfigured = valid.clone();
+        unconfigured.usercron_alert_platform = Some("slack".into());
+        assert!(validate_usercron_alert_config(&unconfigured, &["discord"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn usercron_parse_alert_uses_fixed_configured_channel_and_retries_send_failure() {
+        let health = test_usercron_health();
+        let path = Path::new("/tmp/cronjob.toml");
+        note_usercron_failure(&health, "broken toml", 1);
+        let recorder = RecordingUsercronAlertAdapter::new(1);
+        let mut adapters: HashMap<String, Arc<dyn ChatAdapter>> = HashMap::new();
+        adapters.insert("discord".into(), recorder.clone() as Arc<dyn ChatAdapter>);
+        let target = UsercronAlertTarget {
+            platform: "discord".into(),
+            channel: "ops-channel".into(),
+            thread_id: Some("ops-thread".into()),
+        };
+        let mut tasks = tokio::task::JoinSet::new();
+
+        spawn_due_usercron_health_alert(&mut tasks, &adapters, Some(&target), &health, path);
+        while tasks.join_next().await.is_some() {}
+        assert!(
+            recorder.sent().is_empty(),
+            "injected failure must not be visible"
+        );
+
+        spawn_due_usercron_health_alert(&mut tasks, &adapters, Some(&target), &health, path);
+        while tasks.join_next().await.is_some() {}
+        let sent = recorder.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0.platform, "discord");
+        assert_eq!(sent[0].0.channel_id, "ops-channel");
+        assert_eq!(sent[0].0.thread_id.as_deref(), Some("ops-thread"));
+        assert!(sent[0].1.contains("CRITICAL usercron parse failure"));
+        assert!(take_usercron_alert_due(&health, path).is_none());
     }
 }

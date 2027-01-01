@@ -288,10 +288,33 @@ timezone = "Asia/Taipei"
 ```
 
 1. Every scheduler tick (~1 minute), the file's modification time is checked
-2. If the file changed → re-parse and replace the dynamic job list
+2. If the file changed and parses successfully → replace the dynamic job list. A valid empty file is an intentional empty overlay and clears dynamic jobs.
 3. `config.toml` `[[cron.jobs]]` are the **immutable baseline**; `cronjob.toml` jobs are the **dynamic overlay**
-4. Invalid TOML or bad entries are logged and skipped — baseline jobs are never affected
+4. If the whole file cannot be parsed or read, the scheduler keeps the current in-memory dynamic job list as the last known good configuration instead of clearing it. Baseline jobs are never affected.
 5. Deleting the file removes all dynamic jobs (baseline jobs continue)
+
+#### Parse-failure behavior
+
+The last-known-good overlay is process-local. If OpenAB starts while `cronjob.toml` is already invalid, there is no in-memory last-known-good set, so zero dynamic usercron jobs are active until the file is fixed. If a hot reload fails after at least one successful load, the previous dynamic jobs continue firing.
+
+During a parse/read incident, scheduler writebacks to the invalid file can fail: usercron jobs with an `id` may keep creating new threads instead of pinning `thread_id`, and `disable_on_success` may be unable to write `enabled = false`. OpenAB deliberately does not rewrite or repair the usercron file by itself; fix the TOML and the next hot reload replaces the last-known-good list.
+
+A valid TOML file with individually invalid entries keeps the existing partial-validation behavior: valid entries load and invalid entries are skipped. Whole-file TOML syntax/deserialization failures are the cases protected by last-known-good reloads.
+
+#### Usercron health alerts
+
+Logs always record usercron parse/read incidents. Optionally, configure a fixed operations destination so the scheduler can post one failure alert and one recovery notice without depending on any job defined inside the hot-reloadable file:
+
+```toml
+[cron]
+usercron_enabled = true
+usercron_path = "cronjob.toml"
+usercron_alert_platform = "discord"
+usercron_alert_channel = "123456789012345678"
+usercron_alert_thread_id = "234567890123456789"   # optional
+```
+
+All three alert fields are optional for backward compatibility; when none are set, behavior remains log-only. If any field is set, platform and channel are required and the platform must be configured. Alerts are sent directly through the platform adapter, not through an agent session. A continued incident does not repost every minute; a failed send is retried, and exactly one recovery notice is posted after the file parses successfully again.
 
 ### Agent-Managed Schedules
 

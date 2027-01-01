@@ -720,6 +720,9 @@ Everything cron-related lives under `[cron]`.
 [cron]
 usercron_enabled = true                      # enable hot-reload (default: false)
 usercron_path = "cronjob.toml"               # relative to $HOME/.openab/, or absolute
+# usercron_alert_platform = "discord"        # optional fixed health-alert platform
+# usercron_alert_channel = "123456789012345678"  # required when alert routing is used
+# usercron_alert_thread_id = "234567890123456789" # optional alert thread
 
 [[cron.jobs]]
 enabled = true                               # optional, default: true
@@ -745,6 +748,9 @@ timezone = "UTC"
 |-----|------|---------|-------------|
 | `usercron_enabled` | bool | `false` | Enable usercron hot-reload. Must be explicitly set to `true`. |
 | `usercron_path` | string | — | Path to the external `cronjob.toml`. Relative paths resolve from `$HOME/.openab/`. |
+| `usercron_alert_platform` | string | — | Optional fixed platform for usercron parse/read failure and recovery alerts. Required when alert routing is used. |
+| `usercron_alert_channel` | string | — | Optional fixed channel for usercron health alerts. Required when alert routing is used. |
+| `usercron_alert_thread_id` | string | — | Optional fixed thread for usercron health alerts. |
 
 ### `[[cron.jobs]]` fields
 

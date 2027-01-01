@@ -455,6 +455,14 @@ pub struct CronConfig {
     pub usercron_enabled: bool,
     /// Path to an external cronjob.toml for hot-reloadable user-managed schedules.
     pub usercron_path: Option<String>,
+    /// Optional fixed platform for usercron health alerts. This route is
+    /// intentionally static config rather than data from the hot-reloadable
+    /// usercron file, so whole-file parse failures can still be reported.
+    pub usercron_alert_platform: Option<String>,
+    /// Optional fixed channel for usercron health alerts.
+    pub usercron_alert_channel: Option<String>,
+    /// Optional fixed thread for usercron health alerts.
+    pub usercron_alert_thread_id: Option<String>,
     /// Baseline cronjob definitions: `[[cron.jobs]]`
     #[serde(default)]
     pub jobs: Vec<CronJobConfig>,
